@@ -42,28 +42,50 @@ static DWORD GetExeImageSize() {
 	return ntHeaders->OptionalHeader.SizeOfImage;  // Return the size of the image
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
+static DWORD WINAPI StartupThread(LPVOID lpParam)
 {
-	char line[256];
+	// variables for logging
+    char line[256];
+    char header[256];
+    SYSTEMTIME now;
+    DWORD exeSize = GetExeImageSize();
+    const gameVersion* version = FindGameVersion(exeSize);
+    GetLocalTime(&now);
+    int hour = (now.wHour % 12 == 0) ? 12 : now.wHour % 12;
+    const char* ampm = (now.wHour >= 12) ? "PM" : "AM";
+    
+    // log this at the start of a new log
+    sprintf_s(header, "==================== AC2CutsceneSkip log at %02d-%02d-%04d %02d:%02d:%02 d%s ====================", now.wMonth, now.wDay,  now.wYear, hour, now.wMinute, now.wSecond,ampm);
+    Log(header);
+	// if the exe size doesn't match any known version, log it as unknown
+    if (version == nullptr) {
+        sprintf_s(line, "AC2CutsceneSkip.dll loaded, exe image size: %lu bytes, unknown game version", exeSize);
+        Log(line);
+    }
+	else // if the exe size matches a known version, log it as such
+    {
+        sprintf_s(line, "AC2CutsceneSkip.dll loaded, exe image size: %lu bytes, %s", exeSize, version->name);
+        Log(line);
+    }
+	return 0;
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
+{	
     if (reason == DLL_PROCESS_ATTACH)
     {
         // our own path, e.g. C:\...\AC2CutsceneSkip.asi, then swap the extension for .log
         GetModuleFileNameA(hModule, g_logPath, MAX_PATH);
-		DWORD exeSize = GetExeImageSize();
-		const gameVersion* version = FindGameVersion(exeSize);
+		// variable to hold the last occurrence of '.' in the path, so we can replace it with ".log"
         char* dot = strrchr(g_logPath, '.');
         if (dot) strcpy_s(dot, MAX_PATH - (dot - g_logPath), ".log");
-        if (version == nullptr) {
-			sprintf_s(line, "AC2CutsceneSkip.dll loaded at %p, exe image size: %lu bytes, unknown game version", hModule, exeSize);
-            Log(line);
-        }
-        else
-        {
-            sprintf_s(line, "AC2CutsceneSkip.dll loaded at %p, exe image size: %lu bytes, %s", hModule, exeSize, version->name);
-            Log("AC2CutsceneSkip loaded");
-            Log(line);
-        }
-		
+		// create a new thread to run the startup code, so we don't block the main thread
+		HANDLE mThread = CreateThread(nullptr, 0, StartupThread, nullptr, 0, nullptr);
+
+		if (mThread == nullptr)
+			Log("Failed to create startup thread");
+		else
+		    CloseHandle(mThread);
     }
     return TRUE;
 }
