@@ -55,7 +55,7 @@ static DWORD WINAPI StartupThread(LPVOID lpParam)
     const char* ampm = (now.wHour >= 12) ? "PM" : "AM";
     
     // log this at the start of a new log
-    sprintf_s(header, "==================== AC2CutsceneSkip log at %02d-%02d-%04d %02d:%02d:%02 d%s ====================", now.wMonth, now.wDay,  now.wYear, hour, now.wMinute, now.wSecond,ampm);
+    sprintf_s(header, "==================== AC2CutsceneSkip log at %02d-%02d-%04d %02d:%02d:%02d %s ====================", now.wMonth, now.wDay,  now.wYear, hour, now.wMinute, now.wSecond, ampm);
     Log(header);
 	// if the exe size doesn't match any known version, log it as unknown
     if (version == nullptr) {
@@ -64,6 +64,12 @@ static DWORD WINAPI StartupThread(LPVOID lpParam)
     }
 	else // if the exe size matches a known version, log it as such
     {
+		DWORD* vtableAddress = (DWORD*)version->vtableAddress;
+		DWORD tickFunctionAddress = *vtableAddress; // Get the address of the tick function from the vtable
+		char line_2[256];
+		const char* matchingVersion = (tickFunctionAddress == version->tickFunctionAddress) ? "matches" : "does not match";
+		sprintf_s(line_2, "Tick function address %s expected value: 0x%08X, current value is: 0x%08X, at slot 0x%p", matchingVersion, version->tickFunctionAddress, tickFunctionAddress, vtableAddress);
+		Log(line_2);
         sprintf_s(line, "AC2CutsceneSkip.dll loaded, exe image size: %lu bytes, %s", exeSize, version->name);
         Log(line);
     }
