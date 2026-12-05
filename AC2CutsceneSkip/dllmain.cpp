@@ -9,6 +9,8 @@ typedef int(__thiscall* OnStartFunction)(void*);
 static OnStartFunction g_originalOnStart = nullptr;
 typedef int(__thiscall* OnStopFunction)(void*);
 static OnStopFunction g_originalOnStop = nullptr;
+typedef int(__thiscall* TickFunction)(void*);
+static TickFunction g_originalTick = nullptr;
 
 struct gameVersion
 {
@@ -18,10 +20,12 @@ struct gameVersion
     DWORD onStartFunctionAddress;
 	DWORD onStopSlotAddress;
 	DWORD onStopFunctionAddress;
+    DWORD tickSlotAddress;
+    DWORD tickFunctionAddress;
 };
 static const gameVersion g_gameVersions[] = {
-    { "Steam", 35192832, 0x01CD0944, 0x007AD0E0, 0x01CD094C, 0x007ACEE0 },
-    { "Pirate", 35053568, 0x01CCF9CC, 0x007D59C0, 0x01CCF9D4, 0x007D57C0 }
+    { "Steam", 35192832, 0x01CD0944, 0x007AD0E0, 0x01CD094C, 0x007ACEE0, 0x01CB6160, 0x005900A0 },
+    { "Pirate", 35053568, 0x01CCF9CC, 0x007D59C0, 0x01CCF9D4, 0x007D57C0, 0x01CB5240, 0x005B9510 }
 };
 
 static void Log(const char* text)
@@ -83,7 +87,48 @@ static int __fastcall HookedOnStop(void* self, void* unused) {
 		sprintf_s(message, "Step stopped: %.100s", name);
 		Log(message);
 	}
+
+    for (int i = 0; i < g_activeCount; i++) {
+        if (g_activeSteps[i] == self) {
+            // Remove the step from the active steps array
+			g_activeSteps[i] = g_activeSteps[g_activeCount - 1];
+            g_activeCount--;
+            break;
+        }
+    }
+    sprintf_s(message, "Tracking %d active steps", g_activeCount);
+    Log(message);
+    
     return result;
+}
+
+static void* GetStepScene(void* step) {
+    DWORD* handle = *(DWORD**)((BYTE*)step + 0x11C);
+    if (handle == nullptr) return nullptr;
+    if ((int)handle[2] >= 0) return nullptr;
+    return (void*)handle[0];
+}
+
+static int __fastcall HookedTick(void* self, void* unused) {
+    static void* g_lastLoggedScene = nullptr;
+	int result = g_originalTick(self);
+
+    for (int i = 0; i < g_activeCount; i++) {
+        void* scene = GetStepScene(g_activeSteps[i]);
+        if (scene == self) {
+			DWORD scenState = *(DWORD*)((BYTE*)self + 0x60);
+            if (scenState == 4 && scene != g_lastLoggedScene) {
+				g_lastLoggedScene = scene;
+				char message[256];
+				sprintf_s(message, "Scene playing for step: %.100s", *(const char**)((BYTE*)g_activeSteps[i] + 0x14));
+				Log(message);
+                Log("test");
+                break;
+            }
+        }
+    }
+
+	return result;
 }
 
 static bool InstallHook(DWORD slotAddress, DWORD expectedFunctionAddress, void* hookFunction, void** originalOut) {
@@ -149,6 +194,11 @@ static DWORD WINAPI StartupThread(LPVOID lpParam)
             Log("OnStop hook installed");
         else
             Log("Failed to install OnStop hook");
+		bool tickInstalled = InstallHook(version->tickSlotAddress, version->tickFunctionAddress, (void*)HookedTick, (void**)&g_originalTick);
+		if (tickInstalled)
+			Log("Tick hook installed");
+		else
+			Log("Failed to install Tick hook");
     }
 	return 0;
 }

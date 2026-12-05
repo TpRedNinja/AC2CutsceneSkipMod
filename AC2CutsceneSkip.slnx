@@ -3,5 +3,5 @@
     <Platform Name="x64" />
     <Platform Name="x86" />
   </Configurations>
-  <Project Path="AC2CutsceneSkip/AC2CutsceneSkip.vcxproj" />
+  <Project Path="AC2CutsceneSkip/AC2CutsceneSkip.vcxproj" Id="4c3e13dd-f576-4fb0-acfa-53ccbf72153f" />
 </Solution>
