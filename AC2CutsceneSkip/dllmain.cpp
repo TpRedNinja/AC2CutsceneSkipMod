@@ -2,8 +2,10 @@
 #include <cstdio>
 #include <cstring>
 
+//global variables
 static char g_logPath[MAX_PATH];
 static void* g_activeSteps[16];
+static int g_stepStages[16];
 static int g_activeCount = 0;
 typedef int(__thiscall* OnStartFunction)(void*);
 static OnStartFunction g_originalOnStart = nullptr;
@@ -11,6 +13,11 @@ typedef int(__thiscall* OnStopFunction)(void*);
 static OnStopFunction g_originalOnStop = nullptr;
 typedef int(__thiscall* TickFunction)(void*);
 static TickFunction g_originalTick = nullptr;
+typedef int(__thiscall* InputUpdateFunction)(void*, int);
+static InputUpdateFunction g_originalInputUpdate = nullptr;
+typedef int(__thiscall* PadUpdateFunction)(void*);
+static PadUpdateFunction g_originalPadUpdate = nullptr;
+static bool g_skipRequested = false;
 
 struct gameVersion
 {
@@ -22,10 +29,14 @@ struct gameVersion
 	DWORD onStopFunctionAddress;
     DWORD tickSlotAddress;
     DWORD tickFunctionAddress;
+	DWORD inputUpdateSlotAddress;
+	DWORD inputUpdateFunctionAddress;
+	DWORD padUpdateSlotAddress;
+	DWORD padUpdateFunctionAddress;
 };
 static const gameVersion g_gameVersions[] = {
-    { "Steam", 35192832, 0x01CD0944, 0x007AD0E0, 0x01CD094C, 0x007ACEE0, 0x01CB6160, 0x005900A0 },
-    { "Pirate", 35053568, 0x01CCF9CC, 0x007D59C0, 0x01CCF9D4, 0x007D57C0, 0x01CB5240, 0x005B9510 }
+    { "Steam", 35192832, 0x01CD0944, 0x007AD0E0, 0x01CD094C, 0x007ACEE0, 0x01CB6160, 0x005900A0,  0x01E33B5C, 0x0148C3C0, 0x01E33DC4, 0x01515D90 },
+    { "Pirate", 35053568, 0x01CCF9CC, 0x007D59C0, 0x01CCF9D4, 0x007D57C0, 0x01CB5240, 0x005B9510,  0x01DA525C, 0x009C85D0, 0x01DA54CC, 0x00A52AE0 }
 };
 
 static void Log(const char* text)
@@ -66,6 +77,7 @@ static int __fastcall HookedOnStart(void* self, void* unused) {
 		Log(message);
     }
 	if (g_activeCount < 16) {
+		g_stepStages[g_activeCount] = 0;  // Reset the logged state for this step
         g_activeSteps[g_activeCount++] = self;  // Store the active step
         sprintf_s(message, "Tracking %d active steps", g_activeCount);
         Log(message);
@@ -92,6 +104,7 @@ static int __fastcall HookedOnStop(void* self, void* unused) {
         if (g_activeSteps[i] == self) {
             // Remove the step from the active steps array
 			g_activeSteps[i] = g_activeSteps[g_activeCount - 1];
+			g_stepStages[i] = g_stepStages[g_activeCount - 1];
             g_activeCount--;
             break;
         }
@@ -110,24 +123,54 @@ static void* GetStepScene(void* step) {
 }
 
 static int __fastcall HookedTick(void* self, void* unused) {
-    static void* g_lastLoggedScene = nullptr;
 	int result = g_originalTick(self);
-
+	SYSTEMTIME now;
+    GetLocalTime(&now);
+    int hour = (now.wHour % 12 == 0) ? 12 : now.wHour % 12;
+    const char* ampm = (now.wHour >= 12) ? "PM" : "AM";
     for (int i = 0; i < g_activeCount; i++) {
         void* scene = GetStepScene(g_activeSteps[i]);
         if (scene == self) {
 			DWORD scenState = *(DWORD*)((BYTE*)self + 0x60);
-            if (scenState == 4 && scene != g_lastLoggedScene) {
-				g_lastLoggedScene = scene;
+            const char* name = *(const char**)((BYTE*)g_activeSteps[i] + 0x14);
+            if (scenState == 4 && g_stepStages[i] == 0) {
 				char message[256];
-				sprintf_s(message, "Scene playing for step: %.100s", *(const char**)((BYTE*)g_activeSteps[i] + 0x14));
+				sprintf_s(message, "Scene playing for step: %.100s at %02d:%02d:%02d %s", name, hour, now.wMinute, now.wSecond, ampm);
 				Log(message);
-                Log("test");
+                g_stepStages[i] = 1;
                 break;
+            } else if(scenState != 4 && g_stepStages[i] == 1) {
+                char message[256];
+                sprintf_s(message, "Scene stopped for step: %.100s, at state %u at %02d:%02d:%02d %s", name, scenState, hour, now.wMinute, now.wSecond, ampm);
+                Log(message);
+                g_stepStages[i] = 2;
             }
         }
     }
 
+	return result;
+}
+
+static int __fastcall HookedInputUpdate(void* self, void* unused, int a2) {
+	int result = g_originalInputUpdate(self, a2);
+    BYTE* keyboard = (BYTE*)self + 0x21E10; // current frame, 256 bytes
+	BYTE* previous = (BYTE*)self + 0x21F10; // previous frame
+    const int skipKey = 0x12; // DIK_E, temporary until the ini
+    if ((keyboard[skipKey] & 0x80) && !(previous[skipKey] & 0x80)) {
+        g_skipRequested = true;
+        Log("Skip key pressed");
+    }
+    return result;
+}
+
+static int __fastcall HookedPadUpdate(void* self, void* unused) {
+	int result = g_originalPadUpdate(self);
+	BYTE* pad = (BYTE*)self + 0x25; // current frame, 1 byte
+	BYTE* previous = (BYTE*)self + 0x15; // previous frame
+	if (*pad != 0 && *previous == 0) {
+		g_skipRequested = true;
+		Log("Skip button pressed");
+	}
 	return result;
 }
 
@@ -199,6 +242,16 @@ static DWORD WINAPI StartupThread(LPVOID lpParam)
 			Log("Tick hook installed");
 		else
 			Log("Failed to install Tick hook");
+		bool inputInstalled = InstallHook(version->inputUpdateSlotAddress, version->inputUpdateFunctionAddress, (void*)HookedInputUpdate, (void**)&g_originalInputUpdate);
+		if (inputInstalled)
+			Log("InputUpdate hook installed");
+        else
+			Log("Failed to install InputUpdate hook");
+		bool padInstalled = InstallHook(version->padUpdateSlotAddress, version->padUpdateFunctionAddress, (void*)HookedPadUpdate, (void**)&g_originalPadUpdate);
+		if (padInstalled)
+			Log("PadUpdate hook installed");
+        else
+			Log("Failed to install PadUpdate hook");
     }
 	return 0;
 }
