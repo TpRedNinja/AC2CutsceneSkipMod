@@ -3,17 +3,25 @@
 #include <cstring>
 
 static char g_logPath[MAX_PATH];
+static void* g_activeSteps[16];
+static int g_activeCount = 0;
+typedef int(__thiscall* OnStartFunction)(void*);
+static OnStartFunction g_originalOnStart = nullptr;
+typedef int(__thiscall* OnStopFunction)(void*);
+static OnStopFunction g_originalOnStop = nullptr;
 
 struct gameVersion
 {
     const char* name;
 	DWORD exeSize;
-    DWORD vtableAddress;
-    DWORD tickFunctionAddress;
+    DWORD onStartSlotAddress;
+    DWORD onStartFunctionAddress;
+	DWORD onStopSlotAddress;
+	DWORD onStopFunctionAddress;
 };
 static const gameVersion g_gameVersions[] = {
-    { "Steam", 35192832, 0x01CD0918, 0x007AD0A0 },
-    { "Pirate", 35053568, 0x01CCF9A0, 0x007D5980 }
+    { "Steam", 35192832, 0x01CD0944, 0x007AD0E0, 0x01CD094C, 0x007ACEE0 },
+    { "Pirate", 35053568, 0x01CCF9CC, 0x007D59C0, 0x01CCF9D4, 0x007D57C0 }
 };
 
 static void Log(const char* text)
@@ -42,6 +50,61 @@ static DWORD GetExeImageSize() {
 	return ntHeaders->OptionalHeader.SizeOfImage;  // Return the size of the image
 }
 
+static int __fastcall HookedOnStart(void* self, void* unused) {
+    int result = g_originalOnStart(self);
+    const char* name = *(const char**)((BYTE*)self + 0x14);
+    char message[256];
+
+    if(name == nullptr)
+		Log("Step started with no name");
+    else {
+		sprintf_s(message, "Step started: %.100s", name);
+		Log(message);
+    }
+	if (g_activeCount < 16) {
+        g_activeSteps[g_activeCount++] = self;  // Store the active step
+        sprintf_s(message, "Tracking %d active steps", g_activeCount);
+        Log(message);
+	} else
+    {
+		Log("Active steps array is full, cannot track more steps");
+    }
+	
+    return result;
+}
+
+static int __fastcall HookedOnStop(void* self, void* unused) {
+	int result = g_originalOnStop(self);
+	const char* name = *(const char**)((BYTE*)self + 0x14);
+	char message[256];
+	if (name == nullptr)
+		Log("Step stopped with no name");
+	else {
+		sprintf_s(message, "Step stopped: %.100s", name);
+		Log(message);
+	}
+    return result;
+}
+
+static bool InstallHook(DWORD slotAddress, DWORD expectedFunctionAddress, void* hookFunction, void** originalOut) {
+    DWORD* vtableAddress = (DWORD*)slotAddress;
+    if (*vtableAddress != expectedFunctionAddress)
+        return false;
+    DWORD oldProtect;
+    DWORD ignored;
+    bool canWrite = (VirtualProtect(vtableAddress, sizeof(DWORD), PAGE_READWRITE, &oldProtect) != 0);
+    if (canWrite) {
+		*originalOut = (void*)expectedFunctionAddress; // Store the original function address
+        *vtableAddress = (DWORD)hookFunction;// Replace the on start function with our hook if we can write to the vtable
+        VirtualProtect(vtableAddress, sizeof(DWORD), oldProtect, &ignored);
+        return true;
+    }
+    else {
+        Log("Failed to write to vtable");
+    }
+    return false;
+}
+
 static DWORD WINAPI StartupThread(LPVOID lpParam)
 {
 	// variables for logging
@@ -64,14 +127,28 @@ static DWORD WINAPI StartupThread(LPVOID lpParam)
     }
 	else // if the exe size matches a known version, log it as such
     {
-		DWORD* vtableAddress = (DWORD*)version->vtableAddress;
-		DWORD tickFunctionAddress = *vtableAddress; // Get the address of the tick function from the vtable
-		char line_2[256];
-		const char* matchingVersion = (tickFunctionAddress == version->tickFunctionAddress) ? "matches" : "does not match";
-		sprintf_s(line_2, "Tick function address %s expected value: 0x%08X, current value is: 0x%08X, at slot 0x%p", matchingVersion, version->tickFunctionAddress, tickFunctionAddress, vtableAddress);
-		Log(line_2);
+		// variables for vtable and on start function addresses
+        DWORD* vtableAddress = (DWORD*)version->onStartSlotAddress;
+        DWORD onStartFunctionAddress = *vtableAddress; // Get the address of the on start function from the vtable
+        char line_2[256];
+		bool isMatch = (onStartFunctionAddress == version->onStartFunctionAddress);
+        const char* matchingVersion = (isMatch) ? "matches" : "does not match";
+        
+        //logging stuff
         sprintf_s(line, "AC2CutsceneSkip.dll loaded, exe image size: %lu bytes, %s", exeSize, version->name);
         Log(line);
+        sprintf_s(line_2, "On start function address %s expected value: 0x%08X, current value is: 0x%08X, at slot 0x%p", matchingVersion, version->onStartFunctionAddress, onStartFunctionAddress, vtableAddress);
+        Log(line_2);
+        bool installed = InstallHook(version->onStartSlotAddress,version->onStartFunctionAddress, (void*)HookedOnStart,(void**)&g_originalOnStart);
+        if (installed)
+            Log("OnStart hook installed");
+        else
+			Log("Failed to install OnStart hook");
+		bool stopInstalled = InstallHook(version->onStopSlotAddress, version->onStopFunctionAddress, (void*)HookedOnStop, (void**)&g_originalOnStop);
+        if (stopInstalled)
+            Log("OnStop hook installed");
+        else
+            Log("Failed to install OnStop hook");
     }
 	return 0;
 }
