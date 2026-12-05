@@ -17,7 +17,11 @@ typedef int(__thiscall* InputUpdateFunction)(void*, int);
 static InputUpdateFunction g_originalInputUpdate = nullptr;
 typedef int(__thiscall* PadUpdateFunction)(void*);
 static PadUpdateFunction g_originalPadUpdate = nullptr;
-static bool g_skipRequested = false;
+static ULONGLONG g_skipRequestedAt = 0;   // GetTickCount64() of the last press
+static float g_saveScale = 1.0f;
+static void* g_boostedScene = nullptr;
+static BYTE g_saveEnable;
+static BYTE g_saveIsCutscene;
 
 struct gameVersion
 {
@@ -33,11 +37,15 @@ struct gameVersion
 	DWORD inputUpdateFunctionAddress;
 	DWORD padUpdateSlotAddress;
 	DWORD padUpdateFunctionAddress;
+    DWORD isCutsceneAddress;
 };
+
 static const gameVersion g_gameVersions[] = {
-    { "Steam", 35192832, 0x01CD0944, 0x007AD0E0, 0x01CD094C, 0x007ACEE0, 0x01CB6160, 0x005900A0,  0x01E33B5C, 0x0148C3C0, 0x01E33DC4, 0x01515D90 },
-    { "Pirate", 35053568, 0x01CCF9CC, 0x007D59C0, 0x01CCF9D4, 0x007D57C0, 0x01CB5240, 0x005B9510,  0x01DA525C, 0x009C85D0, 0x01DA54CC, 0x00A52AE0 }
+    { "Steam", 35192832, 0x01CD0944, 0x007AD0E0, 0x01CD094C, 0x007ACEE0, 0x01CB6160, 0x005900A0,  0x01E33B5C, 0x0148C3C0, 0x01E33DC4, 0x01515D90, 0x2213230 },
+    { "Pirate", 35053568, 0x01CCF9CC, 0x007D59C0, 0x01CCF9D4, 0x007D57C0, 0x01CB5240, 0x005B9510,  0x01DA525C, 0x009C85D0, 0x01DA54CC, 0x00A52AE0, 0x2214A80 }
 };
+
+static const gameVersion* g_version = nullptr;
 
 static void Log(const char* text)
 {
@@ -122,28 +130,90 @@ static void* GetStepScene(void* step) {
     return (void*)handle[0];
 }
 
+static float* GetClockScale(void* scene) {
+    BYTE* sceneFirst = *(BYTE**)((BYTE*)scene + 8);
+    if (sceneFirst == nullptr) return nullptr;
+    BYTE* sceneSecond = *(BYTE**)(sceneFirst + 0x6C);
+    if (sceneSecond == nullptr) return nullptr;
+    return (float*)(sceneSecond + 0x5C0 + 0x24);
+}
+
 static int __fastcall HookedTick(void* self, void* unused) {
 	int result = g_originalTick(self);
 	SYSTEMTIME now;
     GetLocalTime(&now);
     int hour = (now.wHour % 12 == 0) ? 12 : now.wHour % 12;
     const char* ampm = (now.wHour >= 12) ? "PM" : "AM";
+	char message[256];
+    BYTE* manager = *(BYTE**)(g_version -> isCutsceneAddress);
+	BYTE isCutscene = 0;
+    if (manager != nullptr) {
+		isCutscene = *(BYTE*)(manager + 0x1C);
+    }
+
+    if (isCutscene != g_saveIsCutscene) {
+        g_saveIsCutscene = isCutscene;
+        sprintf_s(message, "isCutscene changed to %d at %02d:%02d:%02d %s", isCutscene, hour, now.wMinute, now.wSecond, ampm);
+        Log(message);
+    }
+    
     for (int i = 0; i < g_activeCount; i++) {
         void* scene = GetStepScene(g_activeSteps[i]);
         if (scene == self) {
-			DWORD scenState = *(DWORD*)((BYTE*)self + 0x60);
+			DWORD sceneState = *(DWORD*)((BYTE*)self + 0x60);
             const char* name = *(const char**)((BYTE*)g_activeSteps[i] + 0x14);
-            if (scenState == 4 && g_stepStages[i] == 0) {
+            if (sceneState == 4 && g_skipRequestedAt != 0 && GetTickCount64() - g_skipRequestedAt < 250) {
+				float* scale = GetClockScale(self);
+				BYTE* scaleBase = ((BYTE*)scale-0x24);
+                float* scalefloat2 = (float*)(scaleBase + 0x28);
+				BYTE* scaleCheck = (BYTE*)(scaleBase + 0x3C);
+                if (scale != nullptr && *scale > 0 && *scale < 10) {
+                    g_saveScale = *scale;
+					g_saveEnable = *scaleCheck;
+					*scaleCheck = 1; // Enable the scale check
+					*scale = 40.0f; // Boost the scene speed to 40x
+					g_boostedScene = self;
+					sprintf_s(message, "Skip applied for step: %.100s at %02d:%02d:%02d %s, at scale %f, second scale %f, scale check %d", name, hour, now.wMinute, now.wSecond, ampm, g_saveScale, *scalefloat2, g_saveEnable);
+                    Log(message);
+                }
+            }
+            if (sceneState == 4 && g_stepStages[i] == 0) {
 				char message[256];
 				sprintf_s(message, "Scene playing for step: %.100s at %02d:%02d:%02d %s", name, hour, now.wMinute, now.wSecond, ampm);
 				Log(message);
                 g_stepStages[i] = 1;
                 break;
-            } else if(scenState != 4 && g_stepStages[i] == 1) {
+            } else if(sceneState != 4 && g_stepStages[i] == 1) {
                 char message[256];
-                sprintf_s(message, "Scene stopped for step: %.100s, at state %u at %02d:%02d:%02d %s", name, scenState, hour, now.wMinute, now.wSecond, ampm);
+                sprintf_s(message, "Scene stopped for step: %.100s, at state %u at %02d:%02d:%02d %s", name, sceneState, hour, now.wMinute, now.wSecond, ampm);
                 Log(message);
                 g_stepStages[i] = 2;
+            }
+            if (g_boostedScene == self && sceneState == 4) {
+				float* scale = GetClockScale(self);
+                static int times = 0;
+				if (scale != nullptr) {
+					float currentScale = *scale;
+                    if (currentScale != 40.0f && times < 5)
+                    {
+						sprintf_s(message, "Scale changed for step: %.100s at %02d:%02d:%02d %s, from scale %f to scale 40.0f", name, hour, now.wMinute, now.wSecond, ampm, currentScale);
+						Log(message);
+						times++;
+                    }
+					*scale = 40.0f; // Keep the scene speed boosted to 40x
+				}
+            }
+            if (g_boostedScene == self && sceneState != 4) {
+				float* scale = GetClockScale(self);
+				BYTE* scaleBase = ((BYTE*)scale - 0x24);
+				BYTE* scaleCheck = (BYTE*)(scaleBase + 0x3C);
+                if (scale != nullptr) {
+                    *scale = g_saveScale; // Restore the original scale
+					*scaleCheck = g_saveEnable; // Restore the original scale check
+                    sprintf_s(message, "Scale restored for step: %.100s at %02d:%02d:%02d %s, to scale %f, scaleCheck to %d", name, hour, now.wMinute, now.wSecond, ampm, g_saveScale, g_saveEnable);
+                    Log(message);
+                }
+				g_boostedScene = nullptr;
             }
         }
     }
@@ -157,7 +227,7 @@ static int __fastcall HookedInputUpdate(void* self, void* unused, int a2) {
 	BYTE* previous = (BYTE*)self + 0x21F10; // previous frame
     const int skipKey = 0x12; // DIK_E, temporary until the ini
     if ((keyboard[skipKey] & 0x80) && !(previous[skipKey] & 0x80)) {
-        g_skipRequested = true;
+        g_skipRequestedAt = GetTickCount64();
         Log("Skip key pressed");
     }
     return result;
@@ -168,7 +238,7 @@ static int __fastcall HookedPadUpdate(void* self, void* unused) {
 	BYTE* pad = (BYTE*)self + 0x25; // current frame, 1 byte
 	BYTE* previous = (BYTE*)self + 0x15; // previous frame
 	if (*pad != 0 && *previous == 0) {
-		g_skipRequested = true;
+        g_skipRequestedAt = GetTickCount64();
 		Log("Skip button pressed");
 	}
 	return result;
@@ -221,6 +291,7 @@ static DWORD WINAPI StartupThread(LPVOID lpParam)
         char line_2[256];
 		bool isMatch = (onStartFunctionAddress == version->onStartFunctionAddress);
         const char* matchingVersion = (isMatch) ? "matches" : "does not match";
+        g_version = version;
         
         //logging stuff
         sprintf_s(line, "AC2CutsceneSkip.dll loaded, exe image size: %lu bytes, %s", exeSize, version->name);
