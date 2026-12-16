@@ -17,11 +17,25 @@ typedef int(__thiscall* InputUpdateFunction)(void*, int);
 static InputUpdateFunction g_originalInputUpdate = nullptr;
 typedef int(__thiscall* PadUpdateFunction)(void*);
 static PadUpdateFunction g_originalPadUpdate = nullptr;
+typedef void*(*GetMissionManagerFunction)();
+static GetMissionManagerFunction g_originalGetMissionManager = nullptr;
+typedef void(__thiscall* ShowTransitionFunction)(void*,void*,int);
+static ShowTransitionFunction g_originalShowTransition = nullptr;
+typedef int(__thiscall* TransitionsResetFunction)(void*);
+static TransitionsResetFunction g_originalTransitionsReset = nullptr;
+typedef int(*TransitionsEndFunction)();
+static TransitionsEndFunction g_originalTransitionsEnd = nullptr;
+typedef int(__thiscall* TimerRearmFunction)(void*, float);
+static TimerRearmFunction g_originalTimerRearm = nullptr;
 static ULONGLONG g_skipRequestedAt = 0;   // GetTickCount64() of the last press
+static ULONGLONG g_signalGoneSince = 0;
+static bool g_endSkip = false;
 static float g_saveScale = 1.0f;
 static void* g_boostedScene = nullptr;
+static void* g_boostPending = nullptr;
 static BYTE g_saveEnable;
-static BYTE g_saveIsCutscene;
+static ULONGLONG g_coverWasShownAt = 0;
+static bool g_coverUp = false;
 
 struct gameVersion
 {
@@ -37,12 +51,32 @@ struct gameVersion
 	DWORD inputUpdateFunctionAddress;
 	DWORD padUpdateSlotAddress;
 	DWORD padUpdateFunctionAddress;
-    DWORD isCutsceneAddress;
+    DWORD cameraClipVtableAddress;
+	DWORD hideHudClipVtableAddress;
+	DWORD actingClipVtableAddress;
+	DWORD gotoClipVtableAddress;
+	DWORD playerActorVtableAddress;
+	DWORD interactGateVtableAddress;
+	DWORD padInputGateVtableAddress;
+	DWORD uiGateVtableAddress;
+	DWORD zoneGateVtableAddress;
+	DWORD proximityGateVtableAddress;
+	DWORD focusGateVtableAddress;
+	DWORD villaTriggerGateVtableAddress;
+    DWORD getMissionManagerFunctionAddress;
+	DWORD showTransitionFunctionAddress;
+	DWORD transitionsResetFunctionAddress;
+	DWORD transitionsEndFunctionAddress;
+	DWORD timerRearmFunctionAddress;
 };
 
 static const gameVersion g_gameVersions[] = {
-    { "Steam", 35192832, 0x01CD0944, 0x007AD0E0, 0x01CD094C, 0x007ACEE0, 0x01CB6160, 0x005900A0,  0x01E33B5C, 0x0148C3C0, 0x01E33DC4, 0x01515D90, 0x2213230 },
-    { "Pirate", 35053568, 0x01CCF9CC, 0x007D59C0, 0x01CCF9D4, 0x007D57C0, 0x01CB5240, 0x005B9510,  0x01DA525C, 0x009C85D0, 0x01DA54CC, 0x00A52AE0, 0x2214A80 }
+    { "Steam", 35192832, 0x01CD0944, 0x007AD0E0, 0x01CD094C, 0x007ACEE0, 0x01CB6160, 0x005900A0, 0x01E33B5C, 0x0148C3C0, 0x01E33DC4, 0x01515D90,
+    0x1CDE1C8, 0x1DE9DD8, 0x1DE1B50, 0x1DEB9E0, 0x1DD6CF8, 0x1DE4580, 0x1DD7CF0, 0x1DCBD08, 0x1CBCBB8, 0x1CC95D0, 0x1E03328, 0x1DC7A90, 
+    0x4800E0, 0x487410, 0x486B60, 0x4869C0, 0x434B00 },
+    { "Pirate", 35053568, 0x01CCF9CC, 0x007D59C0, 0x01CCF9D4, 0x007D57C0, 0x01CB5240, 0x005B9510, 0x01DA525C, 0x009C85D0, 0x01DA54CC, 0x00A52AE0, 
+    0x01CDD248, 0x01E7F2C8, 0x01E77080, 0x01E80ED0, 0x01E6C288, 0x01E79AB0, 0x01E6D250, 0x01E612E0, 0x01CBBC58, 0x01CC8670, 0x01E987E0, 0x01E5D068,
+    0x004AAB70, 0x004B1EA0, 0x004B15F0, 0x004B1450, 0x0045FFB0 }
 };
 
 static const gameVersion* g_version = nullptr;
@@ -117,6 +151,7 @@ static int __fastcall HookedOnStop(void* self, void* unused) {
             break;
         }
     }
+	g_boostPending = nullptr; // Clear the pending boost if the step is stopped
     sprintf_s(message, "Tracking %d active steps", g_activeCount);
     Log(message);
     
@@ -138,49 +173,178 @@ static float* GetClockScale(void* scene) {
     return (float*)(sceneSecond + 0x5C0 + 0x24);
 }
 
+static void showCover(void* scene) {
+	char message[256];
+	const float coverDuration = 185.0f; // Duration of the cover in seconds
+	if (g_originalGetMissionManager == nullptr || g_originalShowTransition == nullptr) return;
+	BYTE* manager = (BYTE*)g_originalGetMissionManager();
+	if (manager == nullptr) return;
+	BYTE* sceneFirst = *(BYTE**)((BYTE*)scene + 8);
+	if (sceneFirst == nullptr) return;
+	BYTE* sceneSecond = *(BYTE**)(sceneFirst + 0x6C);
+	if (sceneSecond == nullptr) return;
+	g_originalShowTransition(manager, sceneSecond, 2);
+	DWORD managerState = *(DWORD*)(manager + 0x58);
+    void* timerAddress = (void*)(manager + 0x840);
+    if (managerState == 1) {
+		g_originalTimerRearm(timerAddress, coverDuration);
+    }
+	sprintf_s(message, "Cover shown for scene: %p, manager: %p, timer: %p, state: %u", scene, manager, timerAddress, managerState);
+	Log(message);
+}
+
+static void hideCover() {
+    char message[256];
+    if (g_originalGetMissionManager == nullptr || g_originalTransitionsEnd == nullptr || g_originalTransitionsReset == nullptr) return;
+    BYTE* manager = (BYTE*)g_originalGetMissionManager();
+	if (manager == nullptr) return;
+	DWORD managerState = *(DWORD*)(manager + 0x58);
+    if (managerState == 0) return;
+	g_originalTransitionsReset(manager);
+	g_originalTransitionsEnd();
+    sprintf_s(message, "Cover hidden, manager: %p, state: %u", manager, managerState);
+    Log(message);
+}
+
+static bool CheckSceneSignal(void* scene, bool writeLog) {
+	if (g_version == nullptr) return false;
+    BYTE* actors = *(BYTE**)((BYTE*)scene + 0x10);
+	char message[512];
+	if (actors == nullptr) return false;
+	int actorCount = *(WORD*)((BYTE*)scene + 0x16)&0x3fff;
+    if (actorCount == 0 || actorCount > 500) return false;
+	bool playerActorFound = false;
+	bool cameraClipFound = false;
+	bool hideHudClipFound = false;
+	bool playerActingFound = false;
+	bool playerGotoFound = false;
+    bool actingStateTwo = false;
+    bool hardVeto = false;
+    bool softVeto = false;
+	bool isCutscene = false;
+    for (int i = 0; i < actorCount; i++) {
+        BYTE* actor = *(BYTE**)(actors + 4 * i);
+		if (actor == nullptr) continue;
+		DWORD actorVtable = *(DWORD*)actor;
+		if (actorVtable == g_version->playerActorVtableAddress) {
+			playerActorFound = true;
+		}
+		BYTE* clip = *(BYTE**)(actor + 0x0C);
+		int clipCount = *(WORD*)((BYTE*)actor + 0x12) & 0x3fff;
+        if (clip == nullptr || clipCount == 0 || clipCount > 500) continue;
+		for (int j = 0; j < clipCount; j++) {
+			BYTE* clipEntry = *(BYTE**)(clip + 4 * j);
+			if (clipEntry == nullptr) continue;
+			DWORD clipVtable = *(DWORD*)clipEntry;
+			DWORD clipState = *(DWORD*)(clipEntry + 0x18)>>10&7;
+			if (clipState >= 1 && clipState <= 5){
+                if (clipVtable == g_version->cameraClipVtableAddress)
+				    cameraClipFound = true;
+				if (clipVtable == g_version->hideHudClipVtableAddress)
+					hideHudClipFound = true;
+				if (clipVtable == g_version->actingClipVtableAddress && actorVtable == g_version->playerActorVtableAddress)
+					playerActingFound = true;
+                if (clipState == 2) {
+                    DWORD gateBit = *(DWORD*)(clipEntry + 0x94) & 0x20;
+                    if (clipVtable == g_version->actingClipVtableAddress && actorVtable == g_version->playerActorVtableAddress)
+						actingStateTwo = true;
+                    if (clipVtable == g_version->gotoClipVtableAddress && actorVtable == g_version->playerActorVtableAddress)
+                        playerGotoFound = true;
+                    if (gateBit != 0) {
+                        if (clipVtable == g_version->interactGateVtableAddress || clipVtable == g_version->padInputGateVtableAddress
+                            || clipVtable == g_version->uiGateVtableAddress) {
+                            hardVeto = true;
+                        }
+                        if (clipVtable == g_version->zoneGateVtableAddress || clipVtable == g_version->proximityGateVtableAddress 
+                            || clipVtable == g_version->focusGateVtableAddress || clipVtable == g_version->villaTriggerGateVtableAddress) {
+                            softVeto = true;
+                        }
+
+                    }
+                }
+                    
+			}
+		}
+    }
+    bool blocked = false;
+	if (hardVeto || (softVeto && !actingStateTwo && !playerGotoFound))
+		blocked = true;
+    if (!blocked && (cameraClipFound || (hideHudClipFound && playerActingFound)))
+        isCutscene = true;
+    if (writeLog) {
+        sprintf_s(message, "Scene signal: %p, %p, %d"
+            "\nPlayer actor found: %s"
+            "\nCamera clip found: %s"
+            "\nHideHud clip found: %s"
+            "\nisCutscene: %s"
+            "\nblocked: %s"
+            "\nhardVeto: %s"
+            "\nsoftVeto: %s"
+            "\nactingStateTwo: %s"
+            "\nplayerGotoFound: %s"
+            "\nplayerActingFound: %s",
+            scene, actors, actorCount, playerActorFound ? "true" : "false", cameraClipFound ? "true" : "false", hideHudClipFound ? "true" : "false",
+            isCutscene ? "true" : "false", blocked ? "true" : "false", hardVeto ? "true" : "false", softVeto ? "true" : "false", actingStateTwo ? "true" : "false",
+            playerGotoFound ? "true" : "false", playerActingFound ? "true" : "false");
+        Log(message);
+    }
+    return isCutscene;
+}
+
 static int __fastcall HookedTick(void* self, void* unused) {
 	int result = g_originalTick(self);
+    if (g_coverUp && g_boostedScene == nullptr && GetTickCount64() - g_coverWasShownAt >= 2000) {
+        hideCover();
+		g_coverUp = false;
+    }
 	SYSTEMTIME now;
     GetLocalTime(&now);
     int hour = (now.wHour % 12 == 0) ? 12 : now.wHour % 12;
     const char* ampm = (now.wHour >= 12) ? "PM" : "AM";
 	char message[256];
-    BYTE* manager = *(BYTE**)(g_version -> isCutsceneAddress);
-	BYTE isCutscene = 0;
-    if (manager != nullptr) {
-		isCutscene = *(BYTE*)(manager + 0x1C);
-    }
-
-    if (isCutscene != g_saveIsCutscene) {
-        g_saveIsCutscene = isCutscene;
-        sprintf_s(message, "isCutscene changed to %d at %02d:%02d:%02d %s", isCutscene, hour, now.wMinute, now.wSecond, ampm);
-        Log(message);
-    }
     
     for (int i = 0; i < g_activeCount; i++) {
         void* scene = GetStepScene(g_activeSteps[i]);
         if (scene == self) {
 			DWORD sceneState = *(DWORD*)((BYTE*)self + 0x60);
             const char* name = *(const char**)((BYTE*)g_activeSteps[i] + 0x14);
-            if (sceneState == 4 && g_skipRequestedAt != 0 && GetTickCount64() - g_skipRequestedAt < 250) {
-				float* scale = GetClockScale(self);
-				BYTE* scaleBase = ((BYTE*)scale-0x24);
-                float* scalefloat2 = (float*)(scaleBase + 0x28);
-				BYTE* scaleCheck = (BYTE*)(scaleBase + 0x3C);
+            float* scale = GetClockScale(self);
+            BYTE* scaleBase = ((BYTE*)scale - 0x24);
+            float* scalefloat2 = (float*)(scaleBase + 0x28);
+            BYTE* scaleCheck = (BYTE*)(scaleBase + 0x3C);
+
+            if (sceneState == 4 && g_skipRequestedAt != 0 && GetTickCount64() - g_skipRequestedAt < 250 && CheckSceneSignal(self, false)
+                && g_boostPending == nullptr && g_boostedScene == nullptr) {
                 if (scale != nullptr && *scale > 0 && *scale < 10) {
+					showCover(self);
+					g_coverWasShownAt = GetTickCount64();
+                    g_coverUp = true;
+                    g_boostPending = self;
+					Log("Skip requested, cover shown, waiting for 600 milliseconds before applying skip");
+                }
+            }
+            if (g_boostPending == self && GetTickCount64() - g_coverWasShownAt >= 600) {
+                g_boostPending = nullptr;
+                if (sceneState == 4 && CheckSceneSignal(self, false) && scale != nullptr) {
                     g_saveScale = *scale;
-					g_saveEnable = *scaleCheck;
-					*scaleCheck = 1; // Enable the scale check
-					*scale = 40.0f; // Boost the scene speed to 40x
-					g_boostedScene = self;
-					sprintf_s(message, "Skip applied for step: %.100s at %02d:%02d:%02d %s, at scale %f, second scale %f, scale check %d", name, hour, now.wMinute, now.wSecond, ampm, g_saveScale, *scalefloat2, g_saveEnable);
+                    g_saveEnable = *scaleCheck;
+                    *scaleCheck = 1; // Enable the scale check
+                    *scale = 20.0f; // Boost the scene speed to 20x
+                    g_boostedScene = self;
+                    g_signalGoneSince = 0;
+                    g_endSkip = false;
+                    sprintf_s(message, "Skip applied for step: %.100s at %02d:%02d:%02d %s, at scale %f, second scale %f, scale check %d", name, hour, now.wMinute, now.wSecond, ampm, g_saveScale, *scalefloat2, g_saveEnable);
                     Log(message);
+                }
+                else {
+                    Log("Skip requested, but scene state changed or signal lost before applying skip");
                 }
             }
             if (sceneState == 4 && g_stepStages[i] == 0) {
 				char message[256];
 				sprintf_s(message, "Scene playing for step: %.100s at %02d:%02d:%02d %s", name, hour, now.wMinute, now.wSecond, ampm);
 				Log(message);
+                CheckSceneSignal(self, true);
                 g_stepStages[i] = 1;
                 break;
             } else if(sceneState != 4 && g_stepStages[i] == 1) {
@@ -190,20 +354,36 @@ static int __fastcall HookedTick(void* self, void* unused) {
                 g_stepStages[i] = 2;
             }
             if (g_boostedScene == self && sceneState == 4) {
+                ULONGLONG nowTick = GetTickCount64();
+                bool signalNow = CheckSceneSignal(self, false);
+                if (signalNow) {
+                    g_signalGoneSince = 0;
+                }
+                else if (g_signalGoneSince == 0) {
+                    g_signalGoneSince = nowTick;
+                }
+                else {
+                    if (nowTick - g_signalGoneSince > 300) {
+                        g_endSkip = true;
+                        sprintf_s(message, "Signal gone for more than 300 milliseconds, ending skip for scene: %.100s at %02d:%02d:%02d %s", name, hour, now.wMinute, now.wSecond, ampm);
+                        Log(message);
+                    }
+                }
 				float* scale = GetClockScale(self);
                 static int times = 0;
 				if (scale != nullptr) {
 					float currentScale = *scale;
-                    if (currentScale != 40.0f && times < 5)
+                    if (currentScale != 20.0f && times < 5)
                     {
-						sprintf_s(message, "Scale changed for step: %.100s at %02d:%02d:%02d %s, from scale %f to scale 40.0f", name, hour, now.wMinute, now.wSecond, ampm, currentScale);
+						sprintf_s(message, "Scale changed for step: %.100s at %02d:%02d:%02d %s, from scale %f to scale 20.0f", name, hour, now.wMinute, now.wSecond, ampm, currentScale);
 						Log(message);
 						times++;
                     }
-					*scale = 40.0f; // Keep the scene speed boosted to 40x
+                    if(!g_endSkip)
+					    *scale = 20.0f; // Keep the scene speed boosted to 20x
 				}
             }
-            if (g_boostedScene == self && sceneState != 4) {
+            if (g_boostedScene == self && (sceneState != 4 || g_endSkip)) {
 				float* scale = GetClockScale(self);
 				BYTE* scaleBase = ((BYTE*)scale - 0x24);
 				BYTE* scaleCheck = (BYTE*)(scaleBase + 0x3C);
@@ -214,6 +394,7 @@ static int __fastcall HookedTick(void* self, void* unused) {
                     Log(message);
                 }
 				g_boostedScene = nullptr;
+                g_endSkip = false;
             }
         }
     }
@@ -292,6 +473,11 @@ static DWORD WINAPI StartupThread(LPVOID lpParam)
 		bool isMatch = (onStartFunctionAddress == version->onStartFunctionAddress);
         const char* matchingVersion = (isMatch) ? "matches" : "does not match";
         g_version = version;
+		g_originalGetMissionManager = (GetMissionManagerFunction)version->getMissionManagerFunctionAddress;
+		g_originalShowTransition = (ShowTransitionFunction)version->showTransitionFunctionAddress;
+		g_originalTransitionsReset = (TransitionsResetFunction)version->transitionsResetFunctionAddress;
+		g_originalTransitionsEnd = (TransitionsEndFunction)version->transitionsEndFunctionAddress;
+		g_originalTimerRearm = (TimerRearmFunction)version->timerRearmFunctionAddress;
         
         //logging stuff
         sprintf_s(line, "AC2CutsceneSkip.dll loaded, exe image size: %lu bytes, %s", exeSize, version->name);
