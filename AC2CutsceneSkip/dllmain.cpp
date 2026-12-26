@@ -86,6 +86,7 @@ const int worldPendingOffset = 0x10; // offset for world pending in world state 
 const int coverStateOffset = 0x58; // offset for cover state in mission manager
 const int coverStartingState = 1; // state value for cover starting
 const int coverTimerOffset = 0x840; // offset for cover timer in mission manager
+const int coverUseCountOffset = 0x888; // how many times the cover is in use, 0 = already reset
 const int coverTransitionType = 2; // transition type for cover
 const float coverDuration = 185.0f; // Duration of the cover in seconds
 
@@ -119,6 +120,13 @@ const BYTE callOpCode = 0xE8; // the first byte of the call
 const int callLength = 5; // length of the call
 const int presentDeviceOffset = 0xC; // where the Direct3D device sits in the game's render device object
 const float promptMargin = 0.045f; // gap from the screen edges, as a part of the screen height
+
+// ===== Game Bug Fixes =====
+const int listFixLength = 15; // bytes we replace
+// the game's loop: reads the next entry, then checks if there is one
+const BYTE listReadOriginal[listFixLength] = { 0x8B, 0x7C, 0xA8, 0x04, 0x83, 0xC5, 0x01, 0x3B, 0xAE, 0x0C, 0x02, 0x00, 0x00, 0x7C, 0xBE };
+// fixed loop: checks first, then reads
+const BYTE listReadFixed[listFixLength] = { 0x45, 0x3B, 0xAE, 0x0C, 0x02, 0x00, 0x00, 0x7D, 0x06, 0x8B, 0x3C, 0xA8, 0xEB, 0xBF, 0x90 };
 
 // ===== Selected Input Device =====
 const int inputManagerInnerOffset = 0x4; // first hop from the input manager
@@ -372,17 +380,18 @@ struct gameVersion
     DWORD presentFunctionAddress;
     DWORD inputManagerAddress; // pointer to the game's input manager
     DWORD handleManagerAddress; // the game's table of object IDs
+    DWORD listReadAddress; // the list loop that reads one past the end
 };
 
 static const gameVersion g_gameVersions[] = {
     { "Steam", 35192832, 0x01CD0944, 0x007AD0E0, 0x01CD094C, 0x007ACEE0, 0x01CB6160, 0x005900A0, 0x01E33B5C, 0x0148C3C0, 0x01E33DC4, 0x01515D90,
     0x1CDE1C8, 0x1DE9DD8, 0x1DE1B50, 0x1DEB9E0, 0x1DD6CF8, 0x1DE4580, 0x1DD7CF0, 0x1DCBD08, 0x1CBCBB8, 0x1CC95D0, 0x1E03328, 0x1DC7A90, 
     0x4800E0, 0x487410, 0x486B60, 0x4869C0, 0x434B00, 0x0042CBC0, 0x004421A0, 0x02210B30, 0x0223DCEC, 0x01DE0068, 0x02210AB0, 0x01CC46A8, 
-    0x01CC50B0, 0x0048D710, 0x0048D570, 0x01CD3A20, 0x015D4E5B, 0x015D8430, 0x0223DBC0, 0x0223DD00 },
+    0x01CC50B0, 0x0048D710, 0x0048D570, 0x01CD3A20, 0x015D4E5B, 0x015D8430, 0x0223DBC0, 0x0223DD00, 0x01814BC4 },
     { "Pirate", 35053568, 0x01CCF9CC, 0x007D59C0, 0x01CCF9D4, 0x007D57C0, 0x01CB5240, 0x005B9510, 0x01DA525C, 0x009C85D0, 0x01DA54CC, 0x00A52AE0, 
     0x01CDD248, 0x01E7F2C8, 0x01E77080, 0x01E80ED0, 0x01E6C288, 0x01E79AB0, 0x01E6D250, 0x01E612E0, 0x01CBBC58, 0x01CC8670, 0x01E987E0, 0x01E5D068,
     0x004AAB70, 0x004B1EA0, 0x004B15F0, 0x004B1450, 0x0045FFB0, 0x00458350, 0x0046D230, 0x02212500, 0x02214E24, 0x01E755A8, 0x02212480, 0x01CC3748, 
-    0x01CC4150, 0x004B8190, 0x004B7FF0, 0x01CD2AA0, 0x00B0823B, 0x00B0B810, 0x02214D00, 0x02214E38 }
+    0x01CC4150, 0x004B8190, 0x004B7FF0, 0x01CD2AA0, 0x00B0823B, 0x00B0B810, 0x02214D00, 0x02214E38, 0x01AAD5A4 }
 };
 
 static const gameVersion* g_version = nullptr;
@@ -605,6 +614,8 @@ static void hideCover() {
 	if (manager == nullptr) return;
 	DWORD managerState = *(DWORD*)(manager + coverStateOffset);
     if (managerState == 0) return;
+    int useCount = *(int*)(manager + coverUseCountOffset);
+    if (useCount <= 0) return; // the game already reset the cover, resetting it twice crashes the next skip
 	// call the functions to remove the cover and log the result
 	g_originalTransitionsReset(manager);
 	g_originalTransitionsEnd();
@@ -750,27 +761,34 @@ static bool CheckSceneSignal(void* scene, bool writeLog) {
                 if (g_isMuted && clipVtable == g_version->soundPlayClipVtableAddress)
                     RememberVoiceClips(clipEntry);
                 if (clipState == clipRunningState) {
-                    DWORD gateBit = *(DWORD*)(clipEntry + gateFlagOffset) & gateBlockingBit;
                     if (clipVtable == g_version->actingClipVtableAddress && actorVtable == g_version->playerActorVtableAddress)
 						actingStateTwo = true;
                     if (clipVtable == g_version->gotoClipVtableAddress && actorVtable == g_version->playerActorVtableAddress)
                         playerGotoFound = true;
-                    // this clip is holding the scene
-                    if (gateBit != 0) {
-                        // waiting on the player, never skip
-                        if (anyEqual(clipVtable, g_version->interactGateVtableAddress, g_version->padInputGateVtableAddress, g_version->uiGateVtableAddress)) {
-                            hardVeto = true;
+                    bool isGateClip = anyEqual(clipVtable, g_version->interactGateVtableAddress,
+                        g_version->padInputGateVtableAddress, g_version->uiGateVtableAddress, g_version->zoneGateVtableAddress,
+                        g_version->proximityGateVtableAddress, g_version->focusGateVtableAddress, g_version->villaTriggerGateVtableAddress,
+                        g_version->loadingConditionClipVtableAddress);
+                    if (isGateClip) {
+                        DWORD gateBit = *(DWORD*)(clipEntry + gateFlagOffset) & gateBlockingBit;
+                        // this clip is holding the scene
+                        if (gateBit != 0) {
+                            // waiting on the player, never skip
+                            if (anyEqual(clipVtable, g_version->interactGateVtableAddress, g_version->padInputGateVtableAddress, g_version->uiGateVtableAddress)) {
+                                hardVeto = true;
+                            }
+                            // waiting on the position, block unless the player is being moved or acted
+                            if (anyEqual(clipVtable, g_version->zoneGateVtableAddress, g_version->proximityGateVtableAddress,
+                                g_version->focusGateVtableAddress, g_version->villaTriggerGateVtableAddress)) {
+                                softVeto = true;
+                            }
+                            // waiting on loading
+                            if (clipVtable == g_version->loadingConditionClipVtableAddress) {
+                                g_loadingScreenAt = GetTickCount64();
+                            }
                         }
-                        // waiting on the position, block unless the player is being moved or acted
-                        if (anyEqual(clipVtable, g_version->zoneGateVtableAddress, g_version->proximityGateVtableAddress, 
-                            g_version->focusGateVtableAddress, g_version->villaTriggerGateVtableAddress)) {
-                            softVeto = true;
-                        }
-                        // waiting on loading
-						if (clipVtable == g_version->loadingConditionClipVtableAddress) {
-							g_loadingScreenAt = GetTickCount64();
-						}
                     }
+                    
                 }
                     
 			}
@@ -1494,6 +1512,18 @@ static bool InstallCallHook(DWORD callAddress, DWORD expectedFunctionAddress, vo
     FlushInstructionCache(GetCurrentProcess(), call, callLength); // make the CPU re-read the changed code
     return true;
 }
+// fixes the game's loop that reads one past the end of a list
+static bool FixListRead(DWORD address) {
+    BYTE* code = (BYTE*)address;
+    if (memcmp(code, listReadOriginal, listFixLength) != 0) return false; // not the bytes we expected, leave it alone
+    DWORD oldProtect;
+    DWORD ignored;
+    if (VirtualProtect(code, listFixLength, PAGE_EXECUTE_READWRITE, &oldProtect) == 0) return false; // couldn't unlock the code
+    memcpy(code, listReadFixed, listFixLength);
+    VirtualProtect(code, listFixLength, oldProtect, &ignored); // lock it again
+    FlushInstructionCache(GetCurrentProcess(), code, listFixLength); // make the CPU re-read the changed code
+    return true;
+}
 // loads settings from the ini file
 static void LoadSettings() {
     // get the keyboard skip key
@@ -1606,6 +1636,11 @@ static DWORD WINAPI StartupThread(LPVOID lpParam)
             Log("Frame hook installed");
         else
             Log("Failed to install frame hook");
+        bool listFixed = FixListRead(version->listReadAddress);
+        if (listFixed)
+            Log("List read fix installed");
+        else
+            Log("Failed to install list read fix");
     }
 	return 0;
 }
