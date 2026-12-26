@@ -228,7 +228,7 @@ const char* sceneNotValid[] = { "P01_M01_S02_Animus_Scene",  "P01_M01_S05_Animus
 "P03_M01_S08_Fucked_Scene"}; // step names that are never skipped, if theirs nothing in there then its for testing
 const DWORD sceneIdNotValid[] = { 955820763, 2359603378, 2359603379, 504247459, 2359603386, 2359603388, 2359603387, 2359603385, 2359603364, 2359603365, 2359603368, 2359603371, 
 2359603372, 2359603307, 2575080576, 2359603311, 2359603286, 2359603283, 2359603279, 2359603317, 2359603280, 2359603314, 2359603315, 2359603316, 2359603287, 1551859389, 
-2359603288 }; // scene IDs that are never skipped
+2359603288, 2215515892 }; // scene IDs that are never skipped
 
 // ===== Global Variables =====
 // ===== Logging =====
