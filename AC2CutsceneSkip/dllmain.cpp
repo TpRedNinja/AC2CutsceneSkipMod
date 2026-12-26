@@ -11,6 +11,7 @@
 // ===== General Limits =====
 const int messageSize = 256; // size of log message buffer
 const int maxSteps = 64; // maximum number of active steps to track
+const int maxBlockedSteps = 256; // most listed steps that can be running at once
 const int maxListCount = 500; // most actors or clips a list can have
 
 // ===== Skip Input =====
@@ -39,6 +40,15 @@ const int worldOffset = 0x6C; // offset of the world pointer inside that parent 
 const int actorListOffset = 0x10; // offset for actor list in scene
 const int actorCountOffset = 0x16; // offset for actor count in scene
 const int countMask = 0x3fff; // bitmask for actor count and clip count
+// finding a scene's ID in the game's handle table
+const int handleFlagsOffset = 0x4;
+const DWORD handleIndexMask = 0xC3FFFFFF;
+const int handleTableOffset = 0x8C;
+const int handleChunkSize = 12;
+const int handleChunkShift = 14;
+const int handleSlotMask = 0x3FFF;
+const int handleSlotSize = 16;
+const int handleIdOffset = 12;
 
 // ===== Clips =====
 const int clipListOffset = 0x0C; // offset for clip list in actor
@@ -53,6 +63,9 @@ const int promptSecondState = 3; // second state for prompt clip
 const int promptFlagOffset = 0x77; // offset for prompt flag in clip
 const int gateFlagOffset = 0x94; // offset for gate flag in clip
 const int gateBlockingBit = 0x20; // bit for gate blocking in gate flag
+const int gotoCountOffset = 0x76; // how many characters a walk clip moves
+const int gotoDoneListOffset = 0x70; // pointer to one "done" byte per character
+const int gotoArrivedListOffset = 0xBC; // pointer to one "arrived" byte per character
 
 // ===== Game Clock =====
 const int clockOffset = 0x5C0; // offset for clock in world
@@ -78,6 +91,8 @@ const float coverDuration = 185.0f; // Duration of the cover in seconds
 
 // ===== Skip End Rules =====
 const int signalGoneDelay = 300; // 300 milliseconds
+const int signalFreshDelay = 120; // only speed up if a cutscene was seen this recently (ms)
+const int handOverDelay = 100; // quiet time before the skip moves to another scene
 const int maxSkipTime = 180000; // 3 minutes, 700 milliseconds is test value
 const int moveKeys[] = { 0x11, 0x1E, 0x1F, 0x20, 0xC8, 0xD0, 0xCB, 0xCD }; // W, A, S, D, Up, Down, Left, Right key codes
 const int moveHoldDelay = 1000; // 1 second, 100 milliseconds is test value
@@ -152,7 +167,7 @@ const float shadowOffset = 2.0f; // how far the shadow sits, in pixels
 const float textGap = 0.008f; // space between words and circle, part of the screen height
 const int keyNameSize = 32; // size of the key name buffer
 const int scanCodeMask = 0x7F; // the key number without the extended bit
-const int extendedKeyBit = 0x80; // set for keys likee the arrows
+const int extendedKeyBit = 0x80; // set for keys like the arrows
 const int scanCodeShift = 16; // where Windows wants the key number
 const LONG extendedKeyFlag = 0x01000000; // how Windows marks an extended key
 const DWORD textVertexFormat = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1; // screen pixels, color and a picture
@@ -174,8 +189,7 @@ const char* sceneNotValid[] = { "P01_M01_S02_Animus_Scene",  "P01_M01_S05_Animus
 "P01_M02_S05_SpecialCounter_Scene", "P01_M02_S05_Outro_Scene", "P01_M03_S01_Credit", "P01_M04_S01_Intro_Scene", "P01_M04_S01_Talk_Scene", 
 "P01_M04_S01_Kill_Coordinator_Scene", "P01_M04_S03_HallWay", "P01_M04_S02_Meeting_Scene", "P01_M04_SXX_Animus_Scene", "P01_M04_S03_ShaunOptional_Scene",
 "P01_M04_S05_RebeccaOptional_Scene", "P01_M04_S07_LucyOptional_Scene", "P01_M04_S04_ShaunBark_Scene", "P01_M04_S08_LucyOptional2_Scene", 
-"P01_M04_S06_RebeccaBark_Scene", "SQ02_M04_S03_JudgePaintings", "SQ02_M04_S04_UmbertoDies", "SQ03_M04_S11_Scene_VieriConfesses", 
-"SQ04_M06_S05_Scene_FrancescoDeath", "Santa Maria Novella RHP 07_LOOP", "Santa Maria Novella RHP 08_LOOP", "Santa Maria Novella RHP 09_LOOP",
+"P01_M04_S06_RebeccaBark_Scene", "Santa Maria Novella RHP 07_LOOP", "Santa Maria Novella RHP 08_LOOP", "Santa Maria Novella RHP 09_LOOP",
 "Santa Maria Novella RHP 10_LOOP", "Santa Maria Novella RHP 11_LOOP", "Santa Maria Novella RHP 12_LOOP", "Santa Maria Novella RHP 13_LOOP",
 "San Marco RHP 14_LOOP", "San Marco RHP 15_LOOP", "San Marco RHP 16_LOOP", "San Marco RHP 17_LOOP", "San Marco RHP 18_LOOP", "San Marco RHP 19_LOOP",
 "San Giovanni RHP 01_LOOP", "San Giovanni RHP 02_LOOP", "San Giovanni RHP 03_LOOP", "San Giovanni RHP 04_LOOP", "San Giovanni RHP 05_LOOP", "San Giovanni RHP 06_LOOP", 
@@ -200,7 +214,21 @@ const char* sceneNotValid[] = { "P01_M01_S02_Animus_Scene",  "P01_M01_S05_Animus
 "P02_M06_S02_Animus_Scene", "P02_M06_S03_AnimusRoom_Lucy", "CommercialDestrict_RHP01_LOOP", "CommercialDestrict_RHP02_LOOP", "CommercialDestrict_RHP03_SMGloriosa_LOOP",
 "CommercialDestrict_RHP04_LOOP", "CommercialDestrict_RHP05_LOOP", "CulturalDestrict_RHP01_LOOP", "CulturalDestrict_RHP02_SMVisitazione_LOOP", "CulturalDestrict_RHP03_LOOP",
 "CulturalDestrict_RHP04_LOOP", "CulturalDestrict_RHP05_SMCarmini_LOOP", "MilitaryDestrict_RHP07_LOOP ", "MilitaryDestrict_RHP07_LOOP",
-"AdministrativeDestrict_RHP01_SanMarco_LOOP", "AdministrativeDestrict_RHP02_LOOP", "AdministrativeDestrict_RHP03_SanStephano_LOOP", }; // step names that are never skipped, if theirs nothing in there then its for testing
+"AdministrativeDestrict_RHP01_SanMarco_LOOP", "AdministrativeDestrict_RHP02_LOOP", "AdministrativeDestrict_RHP03_SanStephano_LOOP", "Abey_LOOP ", "Tour Forli_LOOP ", 
+"LightHouse Docks_LOOP", "Church OnHill_LOOP", "Tower Forest_LOOP ", "Tower NearMountain_LOOP ", "Church NearMountain_LOOP ", "Tower FlowedVillage_LOOP ", 
+"Tower MainVillage_LOOP ", "DLC special missions Body", "SwimReminder Body", "BoatReminder2 Body", "BoatReminder1 Body", "ContextTuto_Gen_Wet_Feathers Body", 
+"ContextTuto_Gen_Wet_ADB_TemplarIcon Body", "ContextTuto_Gen_Wet_ADB_LGSIcon Body", "ContextTuto_Gen_Wet_ADB_GlyphIcon Body", "ContextTuto_Gen_Wet_ADB_GlyphAvailable Body", 
+"ContextTuto_Gen_Wet_ADB_ActivateGlyph Body", "ContextTuto_Villa_AuditoreCrypt_1 Body", "ContextTuto_Gen_Villa_ADB_TemplarIcon Body", "ContextTuto_Gen_Villa_ADB_LGSIcon Body",
+"ContextTuto_Gen_Villa_ADB_GlyphIcon Body", "ContextTuto_Gen_Villa_ADB_ActivateGlyph Body", "Tower Near Citadel_LOOP", "Torre Rognosa_LOOP", "Torre Cisterna_LOOP",
+"Small Church Tuscany_LOOP", "Near Ruins_LOOP", "Abbaye Monte Oliveto_LOOP", "Farm No1_LOOP", "Farm No2_LOOP", "Farm No3_LOOP", "MilitaryDestrict_RHP01_STGiovani_LOOP ", 
+"MilitaryDestrict_RHP02_Arsenal_LOOP ", "MilitaryDestrict_RHP03_LOOP ", "MilitaryDestrict_RHP04_Castello_LOOP ", "MilitaryDestrict_RHP05_SanZaccaria_LOOP",
+"MilitaryDestrict_RHP06_LOOP ", "MilitaryDestrict_RHP08", "Oltrarno RHP 28_LOOP", "Oltrarno RHP 27_LOOP", "Oltrarno RHP 26_LOOP", "Oltrarno RHP 25_LOOP", "Oltrarno RHP 24_LOOP",
+"Oltrarno RHP 21_LOOP", "Oltrarno RHP 20_LOOP", "MilitaryDestrict_RHP08_LOOP ", "IndustrialDestrict_RHP01_LOOP", "IndustrialDestrict_RHP02_SanGiobbe", 
+"IndustrialDestrict_RHP03", "IndustrialDestrict_RHP04", "IndustrialDestrict_RHP05", "IndustrialDestrict_RHP06", "P03_M01_S01_Intro_Scene", "P03_M01_S07_Vidic_Scene",
+"P03_M01_S08_Fucked_Scene"}; // step names that are never skipped, if theirs nothing in there then its for testing
+const DWORD sceneIdNotValid[] = { 955820763, 2359603378, 2359603379, 504247459, 2359603386, 2359603388, 2359603387, 2359603385, 2359603364, 2359603365, 2359603368, 2359603371, 
+2359603372, 2359603307, 2575080576, 2359603311, 2359603286, 2359603283, 2359603279, 2359603317, 2359603280, 2359603314, 2359603315, 2359603316, 2359603287, 1551859389, 
+2359603288 }; // scene IDs that are never skipped
 
 // ===== Global Variables =====
 // ===== Logging =====
@@ -210,6 +238,8 @@ static char g_logPath[MAX_PATH]; // full path of the log file
 static void* g_activeSteps[maxSteps]; // mission steps running now
 static int g_stepStages[maxSteps]; // per step: 0 new, 1 scene playing, 2 scene stopped
 static int g_activeCount = 0; // how many steps are tracked
+static void* g_blockedSteps[maxBlockedSteps]; // running steps that are on the don't skip list
+static int g_blockedCount = 0; // how many blocked steps there are
 
 // ===== Hooked Game Functions =====
 typedef int(__thiscall* OnStartFunction)(void*);
@@ -252,6 +282,7 @@ static void* g_boostedScene = nullptr; // scene being sped up now
 static bool g_endSkip = false; // an end rule has fired
 static float g_saveScale = 1.0f; // game speed before the skip
 static BYTE g_saveEnable; // speed enable byte before the skip
+static float* g_boostedClock = nullptr; // the clock we sped up
 static ULONGLONG g_skippableAt = 0; // last time a scene could be skipped
 
 // ===== Cover Screen & World Loading =====
@@ -266,13 +297,14 @@ static textPicture g_keyNameText; // the key
 static textPicture g_padNameText; // the button
 
 // ===== End Rules =====
-static ULONGLONG g_signalGoneSince = 0; // when the cutscene signal disappeared
+static ULONGLONG g_lastSignalAt = 0; // when the followed scene last showed a cutscene
 static bool g_moveKeyHeld = false; // a movement key is down
 static ULONGLONG g_movingSince = 0; // when movement started
 static ULONGLONG g_promptSeenAt = 0; // when a prompt was last seen
 static DWORD g_checkpoint = 0; // the scene's last checkpoint
 static ULONGLONG g_progressAt = 0; // when the checkpoint last changed
 static ULONGLONG g_loadingScreenAt = 0; // when loading was last seen
+static void* g_stuckScene = nullptr; // scene whose skip gave up, not offered again
 
 // ===== Mute =====
 static float g_savedVolumes[mutedLineCount]; // volumes from before the skip
@@ -339,17 +371,18 @@ struct gameVersion
     DWORD presentCallAddress;
     DWORD presentFunctionAddress;
     DWORD inputManagerAddress; // pointer to the game's input manager
+    DWORD handleManagerAddress; // the game's table of object IDs
 };
 
 static const gameVersion g_gameVersions[] = {
     { "Steam", 35192832, 0x01CD0944, 0x007AD0E0, 0x01CD094C, 0x007ACEE0, 0x01CB6160, 0x005900A0, 0x01E33B5C, 0x0148C3C0, 0x01E33DC4, 0x01515D90,
     0x1CDE1C8, 0x1DE9DD8, 0x1DE1B50, 0x1DEB9E0, 0x1DD6CF8, 0x1DE4580, 0x1DD7CF0, 0x1DCBD08, 0x1CBCBB8, 0x1CC95D0, 0x1E03328, 0x1DC7A90, 
     0x4800E0, 0x487410, 0x486B60, 0x4869C0, 0x434B00, 0x0042CBC0, 0x004421A0, 0x02210B30, 0x0223DCEC, 0x01DE0068, 0x02210AB0, 0x01CC46A8, 
-    0x01CC50B0, 0x0048D710, 0x0048D570, 0x01CD3A20, 0x015D4E5B, 0x015D8430, 0x0223DBC0 },
+    0x01CC50B0, 0x0048D710, 0x0048D570, 0x01CD3A20, 0x015D4E5B, 0x015D8430, 0x0223DBC0, 0x0223E000 },
     { "Pirate", 35053568, 0x01CCF9CC, 0x007D59C0, 0x01CCF9D4, 0x007D57C0, 0x01CB5240, 0x005B9510, 0x01DA525C, 0x009C85D0, 0x01DA54CC, 0x00A52AE0, 
     0x01CDD248, 0x01E7F2C8, 0x01E77080, 0x01E80ED0, 0x01E6C288, 0x01E79AB0, 0x01E6D250, 0x01E612E0, 0x01CBBC58, 0x01CC8670, 0x01E987E0, 0x01E5D068,
     0x004AAB70, 0x004B1EA0, 0x004B15F0, 0x004B1450, 0x0045FFB0, 0x00458350, 0x0046D230, 0x02212500, 0x02214E24, 0x01E755A8, 0x02212480, 0x01CC3748, 
-    0x01CC4150, 0x004B8190, 0x004B7FF0, 0x01CD2AA0, 0x00B0823B, 0x00B0B810, 0x02214D00 }
+    0x01CC4150, 0x004B8190, 0x004B7FF0, 0x01CD2AA0, 0x00B0823B, 0x00B0B810, 0x02214D00, 0x02214E38 }
 };
 
 static const gameVersion* g_version = nullptr;
@@ -420,11 +453,27 @@ static bool IsSceneNotValid(const char* name) {
     }
     return false;
 }
+// true if this scene ID is on the don't skip list
+static bool IsSceneIdNotValid(DWORD id) {
+    if (id == 0) return false;
+    for (const auto& sceneId : sceneIdNotValid) {
+        if (id == sceneId) return true;
+    }
+    return false;
+}
 // adds a starting step to the list
 static int __fastcall HookedOnStart(void* self, void* unused) {
     int result = g_originalOnStart(self); // run the game's own function first
     const char* name = *(const char**)((BYTE*)self + nameOffset);
-    if (IsSceneNotValid(name)) return result; // on the list, so don't log or track it
+    if (IsSceneNotValid(name)) { // on the list, so don't log or track it
+        if (g_blockedCount < maxBlockedSteps) {
+            g_blockedSteps[g_blockedCount] = self;
+            g_blockedCount++;
+        } else {
+            Log("Blocked steps array is full");
+        }
+        return result; 
+    } 
     char message[messageSize];
 
     if(name == nullptr)
@@ -449,7 +498,16 @@ static int __fastcall HookedOnStart(void* self, void* unused) {
 static int __fastcall HookedOnStop(void* self, void* unused) {
 	int result = g_originalOnStop(self); // run the game's own function first
 	const char* name = *(const char**)((BYTE*)self + nameOffset);
-    if (IsSceneNotValid(name)) return result; // on the list, so it was never tracked
+    if (IsSceneNotValid(name)) { // on the list, forget it and skip the logging
+        for (int i = 0; i < g_blockedCount; i++) {
+            if (g_blockedSteps[i] == self) {
+                g_blockedSteps[i] = g_blockedSteps[g_blockedCount - 1];
+                g_blockedCount--;
+                break;
+            }
+        }
+        return result; 
+    } 
 	char message[messageSize];
 	if (name == nullptr)
 		Log("Step stopped with no name");
@@ -489,6 +547,29 @@ static float* GetClockScale(void* scene) {
     BYTE* sceneSecond = *(BYTE**)(sceneFirst + worldOffset);
     if (sceneSecond == nullptr) return nullptr;
     return (float*)(sceneSecond + clockOffset + clockScaleOffset);
+}
+// the scene's permanent ID, or 0 if it can't be read
+static DWORD GetSceneId(void* scene) {
+    if (g_version == nullptr) return 0;
+    BYTE* object = *(BYTE**)((BYTE*)scene + sceneParentOffset);
+    if (object == nullptr) return 0;
+    DWORD flags = *(DWORD*)(object + handleFlagsOffset) & handleIndexMask;
+    if (flags == 0) return 0;
+    DWORD index = flags - 1;
+    BYTE* chunks = *(BYTE**)(g_version->handleManagerAddress + handleTableOffset);
+    if (chunks == nullptr) return 0;
+    BYTE* base = *(BYTE**)(chunks + (handleChunkSize * (index >> handleChunkShift)));
+    if (base == nullptr) return 0;
+    return *(DWORD*)(base + (handleSlotSize * (index & handleSlotMask)) + handleIdOffset);
+}
+// puts the sped up clock back to normal
+static void RestoreClock() {
+    if (g_boostedClock == nullptr) return;
+    if (g_saveScale > normalSpeed) g_saveScale = normalSpeed;
+    *g_boostedClock = g_saveScale;
+    BYTE* enable = ((BYTE*)g_boostedClock - clockScaleOffset) + clockScaleEnableOffset;
+    *enable = g_saveEnable;
+    g_boostedClock = nullptr;
 }
 // ===== Cover Screen =====
 // shows the game's transition screen over the skip
@@ -721,6 +802,50 @@ static bool CheckSceneSignal(void* scene, bool writeLog) {
     }
     return isCutscene;
 }
+// marks stuck characters as arrived so their walk clips can finish
+static void UnStickWalkClips(void* scene) {
+    if (anyEqual(nullptr, g_version, scene)) return;
+    BYTE* actors = *(BYTE**)((BYTE*)scene + actorListOffset);
+    if (actors == nullptr) return;
+    int actorCount = *(WORD*)((BYTE*)scene + actorCountOffset)& countMask;
+    if (actorCount > maxListCount) return;
+    char message[messageSize];
+    // Actor loop
+    for (int i = 0; i < actorCount; i++) {
+        BYTE* actor = *(BYTE**)(actors + (4 * i));
+        if (actor == nullptr) continue;
+        BYTE* clips = *(BYTE**)(actor + clipListOffset);
+        int clipCount = *(WORD*)(actor + clipCountOffset) & countMask;
+        if (clips == nullptr || clipCount > maxListCount) continue;
+        // Clip loop
+        for (int j = 0; j < clipCount; j++) {
+            BYTE* clip = *(BYTE**)(clips + (4 * j));
+            if (clip == nullptr) continue;
+            if (*(DWORD*)clip != g_version->gotoClipVtableAddress) continue;
+            DWORD clipState = *(DWORD*)(clip + clipStateOffset) >> clipStateShift & clipStateMask;
+            if (clipState != clipRunningState) continue;
+            BYTE* done = *(BYTE**)(clip + gotoDoneListOffset);
+            BYTE* arrived = *(BYTE**)(clip + gotoArrivedListOffset);
+            int walkers = *(WORD*)(clip + gotoCountOffset) & countMask;
+            if (done == nullptr || walkers > maxListCount) continue;
+            int marked = 0;
+            // Character loop
+            for (int k = 0; k < walkers; k++) {
+                if (done[k] != 0) continue;
+                if (arrived != nullptr) {
+                    arrived[k] = 1;
+                }
+                done[k] = 1;
+                marked++;
+            }
+            if (marked > 0) {
+                sprintf_s(message, "Unstuck walk clip %p, marked %d characters as arrived", clip, marked);
+                Log(message);
+            }
+        }
+    }
+
+}
 
 // ===== Controller =====
 // true if the left stick is pushed on any controller
@@ -808,58 +933,28 @@ static int __fastcall HookedTick(void* self, void* unused) {
         if (promptOpen)
             Log("Accept/Decline prompt seen");
     }
+    DWORD sceneState = *(DWORD*)((BYTE*)self + sceneStateOffset);
+    const char* name = "no step"; // stays like this for scenes no step owns
+    bool isBlocked = false; // this scene belongs to a step on the don't skip list
+    for (int i = 0; i < g_blockedCount; i++) {
+        if (GetStepScene(g_blockedSteps[i]) == self) {
+            isBlocked = true;
+            break;
+        }
+    }
+    if (IsSceneIdNotValid(GetSceneId(self))) isBlocked = true; // scenes with no step are listed by ID
+    if (self == g_stuckScene) {
+        if (sceneState != scenePlayingState) {
+            g_stuckScene = nullptr;
+        } else { // no prompt and no skip until this scene is done
+            isBlocked = true;
+        }
+    }
     // find the step that owns this scene
     for (int i = 0; i < g_activeCount; i++) {
         void* scene = GetStepScene(g_activeSteps[i]);
         if (scene == self) {
-			DWORD sceneState = *(DWORD*)((BYTE*)self + sceneStateOffset);
-            const char* name = *(const char**)((BYTE*)g_activeSteps[i] + nameOffset);
-            // game speed values for this scene
-            float* scale = GetClockScale(self);
-            BYTE* scaleBase = ((BYTE*)scale - clockScaleOffset);
-            float* scalefloat2 = (float*)(scaleBase + clockSecondScaleOffset);
-            BYTE* scaleCheck = (BYTE*)(scaleBase + clockScaleEnableOffset);
-            // a press would skip this scene right now
-            if (sceneState == scenePlayingState && CheckSceneSignal(self, false) && !promptOpen && allEqual(nullptr, g_boostPending, g_boostedScene) 
-                && scale != nullptr && *scale > 0 && *scale < maxNormalScale) {
-                g_skippableAt = GetTickCount64();
-            }
-			// start a skip: fresh press, a cutscene, no other skip running, & no prompt open
-            if (sceneState == scenePlayingState && g_skipRequestedAt != 0 && GetTickCount64() - g_skipRequestedAt < pressWindow && CheckSceneSignal(self, false)
-                && allEqual(nullptr, g_boostPending, g_boostedScene) && !promptOpen) {
-                if (scale != nullptr && *scale > 0 && *scale < maxNormalScale) { // speed is still normal
-					showCover(self);
-                    MuteGame();
-					g_coverWasShownAt = GetTickCount64();
-                    g_coverUp = true;
-                    g_waitStartedAt = 0;
-                    g_boostPending = self;
-					Log("Skip requested, cover shown, waiting for 600 milliseconds before applying skip");
-                }
-            }
-            // speed up once the cover has had time to appear
-            if (g_boostPending == self && GetTickCount64() - g_coverWasShownAt >= (boostDelay)) {
-                g_boostPending = nullptr;
-                if (sceneState == scenePlayingState && CheckSceneSignal(self, false) && scale != nullptr) {
-                    g_saveScale = *scale; // remember, to restore later
-                    g_saveEnable = *scaleCheck; // remember, to restore later
-                    *scaleCheck = 1; // Enable the scale check
-                    *scale = speedMultiplier; // Boost the scene speed to 20x
-                    g_boostedScene = self;
-                    // reset the end rule timers
-					g_checkpoint = *(DWORD*)((BYTE*)self + sceneCheckpointOffset);
-					g_progressAt = GetTickCount64();
-					g_loadingScreenAt = 0;
-					g_movingSince = 0;
-                    g_signalGoneSince = 0;
-                    g_endSkip = false;
-                    sprintf_s(message, "Skip applied for step: %.100s at %02d:%02d:%02d %s, at scale %f, second scale %f, scale check %d", name, hour, now.wMinute, now.wSecond, ampm, g_saveScale, *scalefloat2, g_saveEnable);
-                    Log(message);
-                }
-                else {
-                    Log("Skip requested, but scene state changed or signal lost before applying skip");
-                }
-            }
+            name = *(const char**)((BYTE*)g_activeSteps[i] + nameOffset);
             // logging: first time this scene is seen playing
             if (sceneState == scenePlayingState && g_stepStages[i] == 0) {
 				char message[messageSize];
@@ -874,92 +969,170 @@ static int __fastcall HookedTick(void* self, void* unused) {
                 Log(message);
                 g_stepStages[i] = 2;
             }
-            // end rules: checked while skipping
-            if (g_boostedScene == self && sceneState == scenePlayingState) {
-                ULONGLONG nowTick = GetTickCount64();
-				// rule 1: the cutscene signal is gone for more than 300 milliseconds
-                bool signalNow = CheckSceneSignal(self, false);
-                if (signalNow) {
-                    g_signalGoneSince = 0;
-                }
-                else if (g_signalGoneSince == 0) {
-                    g_signalGoneSince = nowTick;
-                }
-                else {
-                    if (nowTick - g_signalGoneSince > signalGoneDelay) {
-                        g_endSkip = true;
-                        sprintf_s(message, "Signal gone for more than 300 milliseconds, ending skip for scene: %.100s at %02d:%02d:%02d %s", name, hour, now.wMinute, now.wSecond, ampm);
-                        Log(message);
-                    }
-                }
-                // rule 2: the cover has been shown for more than the maximum skip time
-                if ((nowTick - g_coverWasShownAt) > maxSkipTime && !g_endSkip)
-                {
-					g_endSkip = true;
-                    sprintf_s(message, "Time cap hit 3 minutes, ending skip for scene: %.100s at %02d:%02d:%02d %s", name, hour, now.wMinute, now.wSecond, ampm);
-					Log(message);
-                }
-				// rule 3: the player is moving for more than 1 second
-                if (!g_moveKeyHeld && !IsStickMoved()) {
-                    g_movingSince = 0;
-                } else if (g_movingSince == 0) {
-                    g_movingSince = nowTick;
-                } else if ((nowTick-g_movingSince) > moveHoldDelay && !g_endSkip) {
-                    g_endSkip = true;
-					sprintf_s(message, "Movement held for more than 1 second, ending skip for scene: %.100s at %02d:%02d:%02d %s", name, hour, now.wMinute, now.wSecond, ampm);
-					Log(message);
-                }
-				// rule 4: an Accept/Decline prompt is open
-                if (promptOpen && !g_endSkip) {
-                    g_endSkip = true;
-					sprintf_s(message, "Accept/Decline prompt open, ending skip for scene: %.100s at %02d:%02d:%02d %s", name, hour, now.wMinute, now.wSecond, ampm);
-					Log(message);
-                }
-				// rule 5: no progress for more than the specified delay
-				DWORD checkpoint = *(DWORD*)((BYTE*)self + sceneCheckpointOffset);
-                if (g_checkpoint != checkpoint) {
-					g_checkpoint = checkpoint;
-					g_progressAt = nowTick;
-                }
-				bool isloading = g_loadingScreenAt != 0 && (GetTickCount64() - g_loadingScreenAt) < loadingRecentWindow;
-                int progressLimit = isloading ? loadingNoProgressDelay : noProgressDelay;
-				if ((nowTick - g_progressAt) > progressLimit && !g_endSkip) {
-					g_endSkip = true;
-					sprintf_s(message, "No progress for more than %d milliseconds, ending skip for scene: %.100s at %02d:%02d:%02d %s", progressLimit, name, hour, now.wMinute, now.wSecond, ampm);
-					Log(message);
-				}
-				float* scale = GetClockScale(self);
-				// limits the "scale changed" log to the first 5 times it happens, to avoid flooding the log
-                static int times = 0;
-				if (scale != nullptr) {
-					float currentScale = *scale;
-                    if (currentScale != speedMultiplier && times < maxScaleChangeLogs)
-                    {
-						sprintf_s(message, "Scale changed for step: %.100s at %02d:%02d:%02d %s, from scale %f to scale %f", name, hour, now.wMinute, now.wSecond, ampm, currentScale, speedMultiplier);
-						Log(message);
-						times++;
-                    }
-					// the game can reset the speed, so set it every frame while skipping, unless the skip is ending
-                    if(!g_endSkip)
-					    *scale = speedMultiplier; // Keep the scene speed boosted to 20x
-				}
+        }
+    }
+    // game speed values for this scene
+    float* scale = GetClockScale(self);
+    BYTE* scaleBase = ((BYTE*)scale - clockScaleOffset);
+    float* scalefloat2 = (float*)(scaleBase + clockSecondScaleOffset);
+    BYTE* scaleCheck = (BYTE*)(scaleBase + clockScaleEnableOffset);
+    // a press would skip this scene right now
+    if (sceneState == scenePlayingState && CheckSceneSignal(self, false) && !promptOpen && allEqual(nullptr, g_boostPending, g_boostedScene)
+        && scale != nullptr && *scale > 0 && *scale < maxNormalScale && !isBlocked) {
+        g_skippableAt = GetTickCount64();
+    }
+    // start a skip: fresh press, a cutscene, no other skip running, & no prompt open
+    if (sceneState == scenePlayingState && g_skipRequestedAt != 0 && GetTickCount64() - g_skipRequestedAt < pressWindow && CheckSceneSignal(self, false)
+        && allEqual(nullptr, g_boostPending, g_boostedScene) && !promptOpen && !isBlocked) {
+        if (scale != nullptr && *scale > 0 && *scale < maxNormalScale) { // speed is still normal
+            showCover(self);
+            MuteGame();
+            g_coverWasShownAt = GetTickCount64();
+            g_coverUp = true;
+            g_waitStartedAt = 0;
+            g_boostPending = self;
+            g_stuckScene = nullptr; // skipping a different scene, forget the old one
+            Log("Skip requested, cover shown, waiting for 600 milliseconds before applying skip");
+            sprintf_s(message, "Skip started on scene ID: %lu", GetSceneId(self));
+            Log(message);
+        }
+    }
+    // speed up once the cover has had time to appear
+    if (g_boostPending == self && GetTickCount64() - g_coverWasShownAt >= (boostDelay)) {
+        g_boostPending = nullptr;
+        if (sceneState == scenePlayingState && CheckSceneSignal(self, false) && scale != nullptr) {
+            g_saveScale = *scale; // remember, to restore later
+            g_saveEnable = *scaleCheck; // remember, to restore later
+            *scaleCheck = 1; // Enable the scale check
+            *scale = speedMultiplier; // Boost the scene speed to 20x
+            g_boostedScene = self;
+            g_boostedClock = scale;
+            // reset the end rule timers
+            g_checkpoint = *(DWORD*)((BYTE*)self + sceneCheckpointOffset);
+            g_progressAt = GetTickCount64();
+            g_loadingScreenAt = 0;
+            g_movingSince = 0;
+            g_lastSignalAt = GetTickCount64();
+            g_endSkip = false;
+            sprintf_s(message, "Skip applied for step: %.100s at %02d:%02d:%02d %s, at scale %f, second scale %f, scale check %d", name, hour, now.wMinute, now.wSecond, ampm, g_saveScale, *scalefloat2, g_saveEnable);
+            Log(message);
+        }
+        else {
+            Log("Skip requested, but scene state changed or signal lost before applying skip");
+        }
+    }
+    if (g_boostedScene != nullptr && sceneState == scenePlayingState && CheckSceneSignal(self, false)){ // a cutscene is showing during a skip
+        if (isBlocked) {
+            if (!g_endSkip) {
+                g_endSkip = true;
+                sprintf_s(message, "Listed scene started, ending skip at %02d:%02d:%02d %s", hour, now.wMinute, now.wSecond, ampm);
+                Log(message);
             }
-            // end the skip: restore the speed (scene stopped or a rule fired)
-            if (g_boostedScene == self && (sceneState != scenePlayingState || g_endSkip)) {
-				float* scale = GetClockScale(self);
-				BYTE* scaleBase = ((BYTE*)scale - clockScaleOffset);
-				BYTE* scaleCheck = (BYTE*)(scaleBase + clockScaleEnableOffset);
-                if (scale != nullptr) {
-                    if (g_saveScale > normalSpeed) g_saveScale = normalSpeed;
-                    *scale = g_saveScale; // Restore the original scale
-					*scaleCheck = g_saveEnable; // Restore the original scale check
-                    sprintf_s(message, "Scale restored for step: %.100s at %02d:%02d:%02d %s, to scale %f, scaleCheck to %d", name, hour, now.wMinute, now.wSecond, ampm, g_saveScale, g_saveEnable);
-                    Log(message);
-                }
-				g_boostedScene = nullptr;
-                g_endSkip = false;
+        } else if (self == g_boostedScene) {
+            g_lastSignalAt = GetTickCount64();
+        } else if ((GetTickCount64() - g_lastSignalAt) > handOverDelay) {
+            g_boostedScene = self;
+            g_lastSignalAt = GetTickCount64();
+            g_checkpoint = *(DWORD*)((BYTE*)self+sceneCheckpointOffset);
+            g_progressAt = GetTickCount64(); // start the progress timer again for the new scene
+            sprintf_s(message, "Skip moved to scene ID: %lu", GetSceneId(self));
+            Log(message);
+            // the new scene uses a different clock
+            if (scale != nullptr && scale != g_boostedClock) {
+                RestoreClock();
+                g_saveScale = *scale;
+                g_saveEnable = *scaleCheck;
+                g_boostedClock = scale;
+                *scale = speedMultiplier;
+                *scaleCheck = 1;
             }
         }
+    }
+    // end rules: checked while skipping
+    if (g_boostedScene != nullptr) {
+        ULONGLONG nowTick = GetTickCount64();
+        // rule 1: the cutscene signal is gone for more than 300 milliseconds
+        if (worldReady == 1 && (nowTick-g_lastSignalAt) > signalGoneDelay && !g_endSkip){
+            g_endSkip = true;
+            sprintf_s(message, "Signal gone for more than 300 milliseconds, ending skip for scene: %.100s at %02d:%02d:%02d %s", name, hour, now.wMinute, now.wSecond, ampm);
+            Log(message);
+        }
+        // rule 2: the cover has been shown for more than the maximum skip time
+        if ((nowTick - g_coverWasShownAt) > maxSkipTime && !g_endSkip)
+        {
+            g_endSkip = true;
+            sprintf_s(message, "Time cap hit 3 minutes, ending skip for scene: %.100s at %02d:%02d:%02d %s", name, hour, now.wMinute, now.wSecond, ampm);
+            Log(message);
+        }
+        // rule 3: the player is moving for more than 1 second
+        if (!g_moveKeyHeld && !IsStickMoved()) {
+            g_movingSince = 0;
+        }
+        else if (g_movingSince == 0) {
+            g_movingSince = nowTick;
+        }
+        else if ((nowTick - g_movingSince) > moveHoldDelay && !g_endSkip) {
+            g_endSkip = true;
+            sprintf_s(message, "Movement held for more than 1 second, ending skip for scene: %.100s at %02d:%02d:%02d %s", name, hour, now.wMinute, now.wSecond, ampm);
+            Log(message);
+        }
+        // rule 4: an Accept/Decline prompt is open
+        if (promptOpen && !g_endSkip) {
+            g_endSkip = true;
+            sprintf_s(message, "Accept/Decline prompt open, ending skip for scene: %.100s at %02d:%02d:%02d %s", name, hour, now.wMinute, now.wSecond, ampm);
+            Log(message);
+        }
+        // rule 5: no progress for more than the specified delay
+        DWORD checkpoint = *(DWORD*)((BYTE*)self + sceneCheckpointOffset);
+        if (self == g_boostedScene && g_checkpoint != checkpoint) { // only the followed scene counts as progress
+            g_checkpoint = checkpoint;
+            g_progressAt = nowTick;
+        }
+        bool isloading = g_loadingScreenAt != 0 && (GetTickCount64() - g_loadingScreenAt) < loadingRecentWindow;
+        int progressLimit = isloading ? loadingNoProgressDelay : noProgressDelay;
+        if ((nowTick - g_progressAt) > progressLimit && !g_endSkip) {
+            g_endSkip = true;
+            g_stuckScene = g_boostedScene; // remember it so it isn't offered again
+            if ((nowTick - g_lastSignalAt) <= signalFreshDelay) { // a character may never arrive, which would hold the scene forever
+                UnStickWalkClips(g_boostedScene);
+            }
+            sprintf_s(message, "No progress for more than %d milliseconds, ending skip for scene: %.100s at %02d:%02d:%02d %s", progressLimit, name, hour, now.wMinute, now.wSecond, ampm);
+            Log(message);
+        }
+        float* scale = GetClockScale(self);
+        // limits the "scale changed" log to the first 5 times it happens, to avoid flooding the log
+        static int times = 0;
+        if (scale != nullptr && scale == g_boostedClock) {
+            float currentScale = *scale;
+            if (currentScale != speedMultiplier && times < maxScaleChangeLogs)
+            {
+                sprintf_s(message, "Scale changed for step: %.100s at %02d:%02d:%02d %s, from scale %f to scale %f", name, hour, now.wMinute, now.wSecond, ampm, currentScale, speedMultiplier);
+                Log(message);
+                times++;
+            }
+            // the game can reset the speed, so set it every frame while skipping, unless the skip is ending
+            if (!g_endSkip) {
+                bool signalFresh = (nowTick - g_lastSignalAt) <= signalFreshDelay;
+                if (signalFresh) {
+                    *scale = speedMultiplier; // Keep the scene speed boosted to 20x
+                    *scaleCheck = 1;
+                } else { // no cutscene right now (loading or gameplay), run at normal speed
+                    if (g_saveScale > normalSpeed) // if its more than 1x then set it to normal speed
+                        *scale = normalSpeed;
+                    else // if not then the saved scale
+                        *scale = g_saveScale;
+                    *scaleCheck = g_saveEnable;
+                }
+            }
+        }
+    }
+    // end the skip: restore the speed (scene stopped or a rule fired)
+    if (g_boostedScene != nullptr && g_endSkip) {
+        RestoreClock();
+        sprintf_s(message, "Scale restored for step: %.100s at %02d:%02d:%02d %s, to scale %f, scaleCheck to %d", name, hour, now.wMinute, now.wSecond, ampm, g_saveScale, g_saveEnable);
+        Log(message);
+        g_boostedScene = nullptr;
+        g_endSkip = false;
     }
 
 	return result;
