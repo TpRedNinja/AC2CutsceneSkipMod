@@ -115,6 +115,16 @@ const int soundHandleOffset = 0x7C; // where the handle pointer sits in the clip
 const int soundObjectOffset = 0x84; // where the sound object sits in the clip
 const float voiceFadeTime = 0.1f; // the fade when stopping
 
+// ===== Sound Check (for the dead audio bug) =====
+const int soundPauseFlagOffset = 0x194; // byte in the settings object, 1 = the game has world sound paused
+const int volumeLineCount = 8; // master, ambience, dialog, music, foley, sfx, menu, motion
+const int soundSettingsOffset = 0x198; // pointer to the sound settings inside the settings object
+const int soundObjectDumpSize = 0x400; // how much of the settings object gets written to the log
+const int soundSettingsDumpSize = 0x100; // how much of the sound settings gets written to the log
+const int soundActionDumpSize = 0x40; // how much of a voice clip's sound action gets written
+const int dumpBytesPerLine = 32; // bytes on one log line
+const ULONGLONG soundCheckDelay = 3000; // milliseconds after unmuting before the "after skip" snapshot
+
 // ===== Frame Hook ====
 const BYTE callOpCode = 0xE8; // the first byte of the call
 const int callLength = 5; // length of the call
@@ -127,6 +137,11 @@ const int listFixLength = 15; // bytes we replace
 const BYTE listReadOriginal[listFixLength] = { 0x8B, 0x7C, 0xA8, 0x04, 0x83, 0xC5, 0x01, 0x3B, 0xAE, 0x0C, 0x02, 0x00, 0x00, 0x7C, 0xBE };
 // fixed loop: checks first, then reads
 const BYTE listReadFixed[listFixLength] = { 0x45, 0x3B, 0xAE, 0x0C, 0x02, 0x00, 0x00, 0x7D, 0x06, 0x8B, 0x3C, 0xA8, 0xEB, 0xBF, 0x90 };
+
+// ===== Crash Log =====
+const int crashStackSlots = 128; // how many stack values are checked for code addresses
+const int crashLineSize = 512; // size of one crash log line
+const DWORD executePages = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY; // memory that holds code
 
 // ===== Selected Input Device =====
 const int inputManagerInnerOffset = 0x4; // first hop from the input manager
@@ -320,6 +335,9 @@ static bool g_isMuted = false; // the game is muted right now
 static BYTE* g_voiceClips[maxVoiceClips]; // voice clips seen during the skip
 static int g_voiceClipCount = 0; // how many are stored
 
+// ===== Sound Check =====
+static ULONGLONG g_soundSnapshotAt = 0; // when to write the "after skip" snapshot, 0 = nothing waiting
+
 // ===== Settings =====
 static char g_iniPath[MAX_PATH]; // full path of the ini file
 static int g_skipKey; // keyboard skip key code, read from the ini
@@ -333,6 +351,10 @@ static bool g_keyHoldFired; // this key hold already skipped
 static bool g_padHoldFired; // same for button
 static void* g_holdingPad; // the pad object doing the holding
 static const char* g_padButtonName = ""; // button name to show
+
+// ===== Crash Log State =====
+static LPTOP_LEVEL_EXCEPTION_FILTER g_previousCrashFilter = nullptr; // the handler that was there before ours
+static volatile LONG g_crashLogged = 0; // 1 once a crash has been written, so it's only written once
 
 struct gameVersion
 {
@@ -432,6 +454,103 @@ static void Log(const char* text)
     if (!file) return; // couldn't open the log
     fprintf(file, "%s\n", text);
     fclose(file);
+}
+
+// ===== Crash Log =====
+// writes a line with plain Windows calls, safer than Log when the game's memory may be damaged
+static void CrashLine(HANDLE file, const char* text) {
+    DWORD written = 0;
+    WriteFile(file, text, (DWORD)strlen(text), &written, nullptr);
+    WriteFile(file, "\r\n", 2, &written, nullptr);
+}
+// the file name part of a path
+static const char* FileName(const char* path) {
+    const char* slash = strrchr(path, '\\');
+    return slash ? slash + 1 : path;
+}
+// turns an address into "module+0xoffset", false if it isn't inside a module
+static bool DescribeAddress(DWORD address, char* out, int size, bool codeOnly) {
+    MEMORY_BASIC_INFORMATION info;
+    if (VirtualQuery((void*)address, &info, sizeof(info)) == 0) return false;
+    if (info.State != MEM_COMMIT || info.Type != MEM_IMAGE) return false;
+    if (codeOnly && (info.Protect & executePages) == 0) return false;
+    char path[MAX_PATH];
+    if (GetModuleFileNameA((HMODULE)info.AllocationBase, path, MAX_PATH) == 0) return false;
+    sprintf_s(out, size, "%s+0x%X", FileName(path), address - (DWORD)info.AllocationBase);
+    return true;
+}
+// lists the loaded modules that don't come from the Windows folder
+static void LogModules(HANDLE file) {
+    char windowsFolder[MAX_PATH];
+    UINT windowsLength = GetWindowsDirectoryA(windowsFolder, MAX_PATH);
+    char line[crashLineSize];
+    char path[MAX_PATH];
+    BYTE* address = nullptr;
+    void* lastBase = nullptr;
+    MEMORY_BASIC_INFORMATION info;
+    CrashLine(file, "    Loaded modules (outside the Windows folder):");
+    // walk the whole address space, one region at a time
+    while (VirtualQuery(address, &info, sizeof(info)) != 0) {
+        if (info.State == MEM_COMMIT && info.Type == MEM_IMAGE && info.AllocationBase != lastBase) {
+            lastBase = info.AllocationBase;
+            if (GetModuleFileNameA((HMODULE)info.AllocationBase, path, MAX_PATH) != 0 && _strnicmp(path, windowsFolder, windowsLength) != 0) {
+                sprintf_s(line, "      %08X  %s", (DWORD)info.AllocationBase, path);
+                CrashLine(file, line);
+            }
+        }
+        BYTE* next = (BYTE*)info.BaseAddress + info.RegionSize;
+        if (next <= address) break; // reached the end
+        address = next;
+    }
+}
+// runs when nothing else handled a crash, writes what happened to the log
+static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* exception) {
+    if (InterlockedExchange(&g_crashLogged, 1) != 0) return EXCEPTION_CONTINUE_SEARCH; // already written
+    HANDLE file = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        EXCEPTION_RECORD* record = exception->ExceptionRecord;
+        CONTEXT* context = exception->ContextRecord;
+        char line[crashLineSize];
+        char place[crashLineSize / 2];
+        DWORD address = (DWORD)record->ExceptionAddress;
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        if (!DescribeAddress(address, place, sizeof(place), false)) strcpy_s(place, "not inside a module");
+        sprintf_s(line, "!!! CRASH at %02d:%02d:%02d: code 0x%08X at %08X %s", now.wHour, now.wMinute, now.wSecond, record->ExceptionCode, address, place);
+        CrashLine(file, line);
+        // for an access violation, say what memory it tried to use
+        if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2) {
+            ULONG_PTR kind = record->ExceptionInformation[0];
+            const char* action = (kind == 0) ? "reading" : (kind == 1) ? "writing" : "executing";
+            sprintf_s(line, "    %s address 0x%08X", action, (DWORD)record->ExceptionInformation[1]);
+            CrashLine(file, line);
+        }
+        sprintf_s(line, "    EAX=%08X EBX=%08X ECX=%08X EDX=%08X ESI=%08X EDI=%08X EBP=%08X ESP=%08X",
+            context->Eax, context->Ebx, context->Ecx, context->Edx, context->Esi, context->Edi, context->Ebp, context->Esp);
+        CrashLine(file, line);
+        // values on the stack that point into code are likely the callers
+        CrashLine(file, "    Code addresses on the stack (possible callers):");
+        DWORD* stack = (DWORD*)context->Esp;
+        for (int i = 0; i < crashStackSlots; i++) {
+            DWORD value = 0;
+            SIZE_T read = 0;
+            // stops instead of crashing again if the stack can't be read
+            if (!ReadProcessMemory(GetCurrentProcess(), stack + i, &value, sizeof(value), &read)) break;
+            if (!DescribeAddress(value, place, sizeof(place), true)) continue;
+            sprintf_s(line, "      [ESP+%03X] %08X %s", i * 4, value, place);
+            CrashLine(file, line);
+        }
+        LogModules(file);
+        CloseHandle(file);
+    }
+    // let whoever was there before us have it too
+    if (g_previousCrashFilter != nullptr) return g_previousCrashFilter(exception);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+// puts our crash handler on top, keeping the one that was there
+static void InstallCrashLogger() {
+    LPTOP_LEVEL_EXCEPTION_FILTER previous = SetUnhandledExceptionFilter(CrashFilter);
+    if (previous != CrashFilter) g_previousCrashFilter = previous;
 }
 
 // ===== Game Version =====
@@ -623,6 +742,52 @@ static void hideCover() {
     Log(message);
 }
 
+// ===== Sound Check =====
+// writes a block of memory to the log as hex
+static void LogBytes(const char* label, const BYTE* address, int size) {
+    char message[messageSize];
+    if (address == nullptr || IsBadReadPtr(address, size)) {
+        sprintf_s(message, "%s: cant read %p", label, address);
+        Log(message);
+        return;
+    }
+    for (int offset = 0; offset < size; offset += dumpBytesPerLine) {
+        int used = sprintf_s(message, "%s +%03X:", label, offset);
+        for (int i = 0; i < dumpBytesPerLine && offset + i < size; i++) {
+            used += sprintf_s(message + used, messageSize - used, " %02X", address[offset + i]);
+        }
+        Log(message);
+    }
+}
+// writes one line with the pause flag and every volume, only when something changed
+static void WatchSound() {
+    if (g_version == nullptr) return;
+    BYTE* settings = *(BYTE**)g_version->volumeSettingsAddress;
+    if (settings == nullptr) return;
+    static int lastFlag = -1; // -1 so the first frame always logs
+    static float lastVolumes[volumeLineCount];
+    int flag = settings[soundPauseFlagOffset];
+    float* volumes = (float*)(settings + volumeBaseOffset);
+    if (flag == lastFlag && memcmp(lastVolumes, volumes, sizeof(lastVolumes)) == 0) return;
+    lastFlag = flag;
+    memcpy(lastVolumes, volumes, sizeof(lastVolumes));
+    char message[messageSize];
+    sprintf_s(message, "Sound: pause flag %d, volumes %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f", flag,
+        volumes[0], volumes[1], volumes[2], volumes[3], volumes[4], volumes[5], volumes[6], volumes[7]);
+    Log(message);
+}
+// writes the whole sound state, to compare before and after a skip
+static void LogSoundSnapshot(const char* label) {
+    if (g_version == nullptr) return;
+    BYTE* settings = *(BYTE**)g_version->volumeSettingsAddress;
+    if (settings == nullptr) return;
+    char message[messageSize];
+    sprintf_s(message, "Sound snapshot %s: object %p, pause flag %d", label, settings, settings[soundPauseFlagOffset]);
+    Log(message);
+    LogBytes("sound", settings, soundObjectDumpSize);
+    LogBytes("soundSettings", *(BYTE**)(settings + soundSettingsOffset), soundSettingsDumpSize);
+}
+
 // ===== Mute =====
 // saves the volumes, then silences them
 static void MuteGame() {
@@ -630,6 +795,8 @@ static void MuteGame() {
     // get settings object
 	BYTE* settings = *(BYTE**)g_version->volumeSettingsAddress;
 	if (settings == nullptr) return; // didn't get the right object so leave so we don't crash
+    g_soundSnapshotAt = 0; // a new skip replaces a waiting "after" snapshot
+    LogSoundSnapshot("before skip");
     // save each original volume value and write a new volume
     for (int line = firstMutedLine; line <= lastMutedLine; line++) {
         float* volume = (float*)(settings + volumeBaseOffset + (4*line));
@@ -652,6 +819,7 @@ static void UnmuteGame() {
     }
     g_isMuted = false;
     Log("Game unmuted");
+    g_soundSnapshotAt = GetTickCount64() + soundCheckDelay; // check the sound again in a few seconds
 }
 // remembers each voice clip that played during a skip.
 static void RememberVoiceClips(BYTE* clip) {
@@ -683,6 +851,10 @@ static void StopVoiceClips() {
         if ((int)handle[handleValidIndex] >= 0) continue;
         DWORD sound = handle[0];
         void* soundObject = (clip + soundObjectOffset);
+        sprintf_s(message, "Voice clip %p, state bits %08lX, playing %d", clip, *(DWORD*)(clip + clipStateOffset),
+            g_originalSoundIsPlaying(soundObject, sound) ? 1 : 0);
+        Log(message);
+        LogBytes("action", clip + soundActionOffset, soundActionDumpSize);
         if (g_originalSoundIsPlaying(soundObject, sound)) {
             g_originalSoundStop(soundObject, sound, voiceFadeTime);
             stopped++;
@@ -1471,6 +1643,12 @@ static int __fastcall HookedPresent(void* self, void* unused, int a2, int a3, in
         logged = true;
         Log("Frame Hook Running");
         LogScreenSize(self);
+        InstallCrashLogger(); // again, in case the game replaced our handler while starting
+    }
+    WatchSound(); // logs when the game pauses world sound or a volume changes
+    if (g_soundSnapshotAt != 0 && GetTickCount64() >= g_soundSnapshotAt) {
+        g_soundSnapshotAt = 0;
+        LogSoundSnapshot("after skip");
     }
     if (g_coverUp || (g_skippableAt != 0 && (GetTickCount64() - g_skippableAt) < skippableWindow)) {
         DrawPrompt(self);
@@ -1573,6 +1751,8 @@ static DWORD WINAPI StartupThread(LPVOID lpParam)
     // log this at the start of a new log
     sprintf_s(header, "==================== AC2CutsceneSkip log at %02d-%02d-%04d %02d:%02d:%02d %s ====================", now.wMonth, now.wDay,  now.wYear, hour, now.wMinute, now.wSecond, ampm);
     Log(header);
+    InstallCrashLogger();
+    Log("Crash logger installed");
 	// if the exe size doesn't match any known version, log it as unknown
     if (version == nullptr) {
         sprintf_s(line, "AC2CutsceneSkip.dll loaded, exe image size: %lu bytes, unknown game version", exeSize);
