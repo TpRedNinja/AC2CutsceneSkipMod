@@ -102,6 +102,17 @@ const int promptOpenWindow = 500; // 500 milliseconds for prompt open window
 const int noProgressDelay = 6000; // 6 seconds for no progress delay
 const int loadingNoProgressDelay = 20000; // 20 seconds for loading no progress delay
 const int loadingRecentWindow = 1000; // 1 second for loading recent window
+// the only scenes whose stuck walk clips we finish
+const char* const unstickSceneNames[] = {
+    "SQ01_M04_S04_HideSpotTuto",
+    "Palazzo Encounter",
+    "SQ02_M03_S02_MeetLeo",
+    "SQ04_M03_S02_Scene_LaVolpeRunAway",
+    "Cinematic Dante retreats inside",
+    "Scene Complete 1",
+    "Scene Complete 2",
+    "Outro",
+};
 
 // ===== Mute =====
 const int volumeBaseOffset = 0xE4; //offset for first volume value in the settings object
@@ -115,16 +126,6 @@ const int soundHandleOffset = 0x7C; // where the handle pointer sits in the clip
 const int soundObjectOffset = 0x84; // where the sound object sits in the clip
 const float voiceFadeTime = 0.1f; // the fade when stopping
 
-// ===== Sound Check (for the dead audio bug) =====
-const int soundPauseFlagOffset = 0x194; // byte in the settings object, 1 = the game has world sound paused
-const int volumeLineCount = 8; // master, ambience, dialog, music, foley, sfx, menu, motion
-const int soundSettingsOffset = 0x198; // pointer to the sound settings inside the settings object
-const int soundObjectDumpSize = 0x400; // how much of the settings object gets written to the log
-const int soundSettingsDumpSize = 0x100; // how much of the sound settings gets written to the log
-const int soundActionDumpSize = 0x40; // how much of a voice clip's sound action gets written
-const int dumpBytesPerLine = 32; // bytes on one log line
-const ULONGLONG soundCheckDelay = 3000; // milliseconds after unmuting before the "after skip" snapshot
-
 // ===== Frame Hook ====
 const BYTE callOpCode = 0xE8; // the first byte of the call
 const int callLength = 5; // length of the call
@@ -137,6 +138,18 @@ const int listFixLength = 15; // bytes we replace
 const BYTE listReadOriginal[listFixLength] = { 0x8B, 0x7C, 0xA8, 0x04, 0x83, 0xC5, 0x01, 0x3B, 0xAE, 0x0C, 0x02, 0x00, 0x00, 0x7C, 0xBE };
 // fixed loop: checks first, then reads
 const BYTE listReadFixed[listFixLength] = { 0x45, 0x3B, 0xAE, 0x0C, 0x02, 0x00, 0x00, 0x7D, 0x06, 0x8B, 0x3C, 0xA8, 0xEB, 0xBF, 0x90 };
+
+// ===== Dead Audio Fix =====
+// the game sometimes gives the sound engine a position that is not a number, which kills all game sound
+const int setPositionLength = 7; // bytes we move out of the sound engine's set position function
+const BYTE setPositionOriginal[setPositionLength] = { 0x83, 0xEC, 0x2C, 0x8B, 0x44, 0x24, 0x30 };
+const int positionValueCount = 6; // position x, y, z and direction x, y, z
+const DWORD floatExponentBits = 0x7F800000; // all of these set = the float is not a number or infinite
+const int soundSuccess = 1; // what the sound engine returns when a call worked
+const int maxBadPositionLogs = 10; // how many dropped positions get a log line
+const int jumpLength = 5; // length of a jmp instruction
+const BYTE jumpOpCode = 0xE9;
+const BYTE nopOpCode = 0x90;
 
 // ===== Crash Log =====
 const int crashStackSlots = 128; // how many stack values are checked for code addresses
@@ -303,6 +316,7 @@ static ULONGLONG g_skipRequestedAt = 0; // time of the last skip press
 static void* g_boostPending = nullptr; // scene waiting to be sped up
 static void* g_boostedScene = nullptr; // scene being sped up now
 static bool g_endSkip = false; // an end rule has fired
+static bool g_canUnstick = false; // this skip started on a scene with a stuck walk
 static float g_saveScale = 1.0f; // game speed before the skip
 static BYTE g_saveEnable; // speed enable byte before the skip
 static float* g_boostedClock = nullptr; // the clock we sped up
@@ -334,9 +348,6 @@ static float g_savedVolumes[mutedLineCount]; // volumes from before the skip
 static bool g_isMuted = false; // the game is muted right now
 static BYTE* g_voiceClips[maxVoiceClips]; // voice clips seen during the skip
 static int g_voiceClipCount = 0; // how many are stored
-
-// ===== Sound Check =====
-static ULONGLONG g_soundSnapshotAt = 0; // when to write the "after skip" snapshot, 0 = nothing waiting
 
 // ===== Settings =====
 static char g_iniPath[MAX_PATH]; // full path of the ini file
@@ -403,17 +414,18 @@ struct gameVersion
     DWORD inputManagerAddress; // pointer to the game's input manager
     DWORD handleManagerAddress; // the game's table of object IDs
     DWORD listReadAddress; // the list loop that reads one past the end
+    DWORD setPositionAddress; // Dead audio fix: the sound engine's set position function
 };
 
 static const gameVersion g_gameVersions[] = {
     { "Steam", 35192832, 0x01CD0944, 0x007AD0E0, 0x01CD094C, 0x007ACEE0, 0x01CB6160, 0x005900A0, 0x01E33B5C, 0x0148C3C0, 0x01E33DC4, 0x01515D90,
     0x1CDE1C8, 0x1DE9DD8, 0x1DE1B50, 0x1DEB9E0, 0x1DD6CF8, 0x1DE4580, 0x1DD7CF0, 0x1DCBD08, 0x1CBCBB8, 0x1CC95D0, 0x1E03328, 0x1DC7A90, 
     0x4800E0, 0x487410, 0x486B60, 0x4869C0, 0x434B00, 0x0042CBC0, 0x004421A0, 0x02210B30, 0x0223DCEC, 0x01DE0068, 0x02210AB0, 0x01CC46A8, 
-    0x01CC50B0, 0x0048D710, 0x0048D570, 0x01CD3A20, 0x015D4E5B, 0x015D8430, 0x0223DBC0, 0x0223DD00, 0x01814BC4 },
+    0x01CC50B0, 0x0048D710, 0x0048D570, 0x01CD3A20, 0x015D4E5B, 0x015D8430, 0x0223DBC0, 0x0223DD00, 0x01814BC4, 0x0170BFF0 },
     { "Pirate", 35053568, 0x01CCF9CC, 0x007D59C0, 0x01CCF9D4, 0x007D57C0, 0x01CB5240, 0x005B9510, 0x01DA525C, 0x009C85D0, 0x01DA54CC, 0x00A52AE0, 
     0x01CDD248, 0x01E7F2C8, 0x01E77080, 0x01E80ED0, 0x01E6C288, 0x01E79AB0, 0x01E6D250, 0x01E612E0, 0x01CBBC58, 0x01CC8670, 0x01E987E0, 0x01E5D068,
     0x004AAB70, 0x004B1EA0, 0x004B15F0, 0x004B1450, 0x0045FFB0, 0x00458350, 0x0046D230, 0x02212500, 0x02214E24, 0x01E755A8, 0x02212480, 0x01CC3748, 
-    0x01CC4150, 0x004B8190, 0x004B7FF0, 0x01CD2AA0, 0x00B0823B, 0x00B0B810, 0x02214D00, 0x02214E38, 0x01AAD5A4 }
+    0x01CC4150, 0x004B8190, 0x004B7FF0, 0x01CD2AA0, 0x00B0823B, 0x00B0B810, 0x02214D00, 0x02214E38, 0x01AAD5A4, 0x00C44AF0 }
 };
 
 static const gameVersion* g_version = nullptr;
@@ -742,52 +754,6 @@ static void hideCover() {
     Log(message);
 }
 
-// ===== Sound Check =====
-// writes a block of memory to the log as hex
-static void LogBytes(const char* label, const BYTE* address, int size) {
-    char message[messageSize];
-    if (address == nullptr || IsBadReadPtr(address, size)) {
-        sprintf_s(message, "%s: cant read %p", label, address);
-        Log(message);
-        return;
-    }
-    for (int offset = 0; offset < size; offset += dumpBytesPerLine) {
-        int used = sprintf_s(message, "%s +%03X:", label, offset);
-        for (int i = 0; i < dumpBytesPerLine && offset + i < size; i++) {
-            used += sprintf_s(message + used, messageSize - used, " %02X", address[offset + i]);
-        }
-        Log(message);
-    }
-}
-// writes one line with the pause flag and every volume, only when something changed
-static void WatchSound() {
-    if (g_version == nullptr) return;
-    BYTE* settings = *(BYTE**)g_version->volumeSettingsAddress;
-    if (settings == nullptr) return;
-    static int lastFlag = -1; // -1 so the first frame always logs
-    static float lastVolumes[volumeLineCount];
-    int flag = settings[soundPauseFlagOffset];
-    float* volumes = (float*)(settings + volumeBaseOffset);
-    if (flag == lastFlag && memcmp(lastVolumes, volumes, sizeof(lastVolumes)) == 0) return;
-    lastFlag = flag;
-    memcpy(lastVolumes, volumes, sizeof(lastVolumes));
-    char message[messageSize];
-    sprintf_s(message, "Sound: pause flag %d, volumes %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f", flag,
-        volumes[0], volumes[1], volumes[2], volumes[3], volumes[4], volumes[5], volumes[6], volumes[7]);
-    Log(message);
-}
-// writes the whole sound state, to compare before and after a skip
-static void LogSoundSnapshot(const char* label) {
-    if (g_version == nullptr) return;
-    BYTE* settings = *(BYTE**)g_version->volumeSettingsAddress;
-    if (settings == nullptr) return;
-    char message[messageSize];
-    sprintf_s(message, "Sound snapshot %s: object %p, pause flag %d", label, settings, settings[soundPauseFlagOffset]);
-    Log(message);
-    LogBytes("sound", settings, soundObjectDumpSize);
-    LogBytes("soundSettings", *(BYTE**)(settings + soundSettingsOffset), soundSettingsDumpSize);
-}
-
 // ===== Mute =====
 // saves the volumes, then silences them
 static void MuteGame() {
@@ -795,8 +761,6 @@ static void MuteGame() {
     // get settings object
 	BYTE* settings = *(BYTE**)g_version->volumeSettingsAddress;
 	if (settings == nullptr) return; // didn't get the right object so leave so we don't crash
-    g_soundSnapshotAt = 0; // a new skip replaces a waiting "after" snapshot
-    LogSoundSnapshot("before skip");
     // save each original volume value and write a new volume
     for (int line = firstMutedLine; line <= lastMutedLine; line++) {
         float* volume = (float*)(settings + volumeBaseOffset + (4*line));
@@ -819,7 +783,6 @@ static void UnmuteGame() {
     }
     g_isMuted = false;
     Log("Game unmuted");
-    g_soundSnapshotAt = GetTickCount64() + soundCheckDelay; // check the sound again in a few seconds
 }
 // remembers each voice clip that played during a skip.
 static void RememberVoiceClips(BYTE* clip) {
@@ -851,10 +814,6 @@ static void StopVoiceClips() {
         if ((int)handle[handleValidIndex] >= 0) continue;
         DWORD sound = handle[0];
         void* soundObject = (clip + soundObjectOffset);
-        sprintf_s(message, "Voice clip %p, state bits %08lX, playing %d", clip, *(DWORD*)(clip + clipStateOffset),
-            g_originalSoundIsPlaying(soundObject, sound) ? 1 : 0);
-        Log(message);
-        LogBytes("action", clip + soundActionOffset, soundActionDumpSize);
         if (g_originalSoundIsPlaying(soundObject, sound)) {
             g_originalSoundStop(soundObject, sound, voiceFadeTime);
             stopped++;
@@ -991,6 +950,14 @@ static bool CheckSceneSignal(void* scene, bool writeLog) {
         Log(message);
     }
     return isCutscene;
+}
+// true if this scene is on the unstick list
+static bool IsUnstickScene(const char* name) {
+    if (name == nullptr) return false;
+    for (const char* sceneName : unstickSceneNames) {
+        if (strcmp(sceneName, name) == 0) return true;
+    }
+    return false;
 }
 // marks stuck characters as arrived so their walk clips can finish
 static void UnStickWalkClips(void* scene) {
@@ -1204,6 +1171,7 @@ static int __fastcall HookedTick(void* self, void* unused) {
             g_movingSince = 0;
             g_lastSignalAt = GetTickCount64();
             g_endSkip = false;
+            g_canUnstick = IsUnstickScene(name); // only listed scenes get unstuck
             sprintf_s(message, "Skip applied for step: %.100s at %02d:%02d:%02d %s, at scale %f, second scale %f, scale check %d", name, hour, now.wMinute, now.wSecond, ampm, g_saveScale, *scalefloat2, g_saveEnable);
             Log(message);
         }
@@ -1237,6 +1205,10 @@ static int __fastcall HookedTick(void* self, void* unused) {
                 *scaleCheck = 1;
             }
         }
+    }
+    // the skipped scene just stopped, so drop to normal speed now instead of waiting for the signal to age out
+    if (self == g_boostedScene && sceneState != scenePlayingState && (GetTickCount64() - g_lastSignalAt) <= signalFreshDelay) {
+        g_lastSignalAt = GetTickCount64() - signalFreshDelay - 1; // count the cutscene as gone, the speed is set below
     }
     // end rules: checked while skipping
     if (g_boostedScene != nullptr) {
@@ -1283,7 +1255,7 @@ static int __fastcall HookedTick(void* self, void* unused) {
         if ((nowTick - g_progressAt) > progressLimit && !g_endSkip) {
             g_endSkip = true;
             g_stuckScene = g_boostedScene; // remember it so it isn't offered again
-            if ((nowTick - g_lastSignalAt) <= signalFreshDelay) { // a character may never arrive, which would hold the scene forever
+            if (g_canUnstick && (nowTick - g_lastSignalAt) <= signalFreshDelay) { // a character may never arrive, which would hold the scene forever
                 UnStickWalkClips(g_boostedScene);
             }
             sprintf_s(message, "No progress for more than %d milliseconds, ending skip for scene: %.100s at %02d:%02d:%02d %s", progressLimit, name, hour, now.wMinute, now.wSecond, ampm);
@@ -1645,11 +1617,6 @@ static int __fastcall HookedPresent(void* self, void* unused, int a2, int a3, in
         LogScreenSize(self);
         InstallCrashLogger(); // again, in case the game replaced our handler while starting
     }
-    WatchSound(); // logs when the game pauses world sound or a volume changes
-    if (g_soundSnapshotAt != 0 && GetTickCount64() >= g_soundSnapshotAt) {
-        g_soundSnapshotAt = 0;
-        LogSoundSnapshot("after skip");
-    }
     if (g_coverUp || (g_skippableAt != 0 && (GetTickCount64() - g_skippableAt) < skippableWindow)) {
         DrawPrompt(self);
     }
@@ -1700,6 +1667,50 @@ static bool FixListRead(DWORD address) {
     memcpy(code, listReadFixed, listFixLength);
     VirtualProtect(code, listFixLength, oldProtect, &ignored); // lock it again
     FlushInstructionCache(GetCurrentProcess(), code, listFixLength); // make the CPU re-read the changed code
+    return true;
+}
+// ===== Dead Audio Fix =====
+typedef int(__cdecl* SetPositionFunction)(DWORD object, const DWORD* position, DWORD listener);
+static SetPositionFunction g_originalSetPosition = nullptr;
+// drops any position that is not a number, so it never reaches the sound mix
+static int __cdecl HookedSetPosition(DWORD object, const DWORD* position, DWORD listener) {
+    for (int i = 0; i < positionValueCount; i++) {
+        if ((position[i] & floatExponentBits) != floatExponentBits) continue; // this value is a normal number
+        static int logged = 0;
+        static DWORD lastObject = 0; // so the same object isn't written over and over
+        if (object != lastObject && logged < maxBadPositionLogs) {
+            logged++;
+            lastObject = object;
+            char message[messageSize];
+            sprintf_s(message, "Dropped a broken sound position, object %08lX", object);
+            Log(message);
+        }
+        return soundSuccess; // tell the game it worked, the sound keeps its last good position
+    }
+    return g_originalSetPosition(object, position, listener);
+}
+// puts a jump to our check at the start of the set position function
+static bool FixSoundPosition(DWORD address) {
+    BYTE* code = (BYTE*)address;
+    if (memcmp(code, setPositionOriginal, setPositionLength) != 0) return false; // not the bytes we expected, leave it alone
+    // the moved bytes plus a jump back, so we can still call the game's function
+    BYTE* trampoline = (BYTE*)VirtualAlloc(nullptr, setPositionLength + jumpLength, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (trampoline == nullptr) return false;
+    memcpy(trampoline, code, setPositionLength);
+    trampoline[setPositionLength] = jumpOpCode;
+    *(int*)(trampoline + setPositionLength + 1) = (int)((code + setPositionLength) - (trampoline + setPositionLength + jumpLength));
+    g_originalSetPosition = (SetPositionFunction)trampoline;
+
+    DWORD oldProtect;
+    DWORD ignored;
+    if (VirtualProtect(code, setPositionLength, PAGE_EXECUTE_READWRITE, &oldProtect) == 0) return false; // couldn't unlock the code
+    BYTE jump[setPositionLength];
+    memset(jump, nopOpCode, setPositionLength);
+    jump[0] = jumpOpCode;
+    *(int*)(jump + 1) = (int)((BYTE*)&HookedSetPosition - (code + jumpLength));
+    memcpy(code, jump, setPositionLength);
+    VirtualProtect(code, setPositionLength, oldProtect, &ignored); // lock it again
+    FlushInstructionCache(GetCurrentProcess(), code, setPositionLength); // make the CPU re-read the changed code
     return true;
 }
 // loads settings from the ini file
@@ -1821,6 +1832,11 @@ static DWORD WINAPI StartupThread(LPVOID lpParam)
             Log("List read fix installed");
         else
             Log("Failed to install list read fix");
+        bool soundFixed = FixSoundPosition(version->setPositionAddress);
+        if (soundFixed)
+            Log("Dead audio fix installed");
+        else
+            Log("Failed to install dead audio fix");
     }
 	return 0;
 }
